@@ -1,0 +1,132 @@
+[
+  {
+    "timestamp": "2026-12-24T14:58:09.534473",
+    "source_files": [
+      "Code des Obligations et des Contrats.pdf",
+      "Code du travail.pdf",
+      "jort-journal-officiel-fr-2024-096.pdf",
+      "jort-journal-officiel-fr-2025-061.pdf",
+      "jort-journal-officiel-fr-2025-148.pdf",
+      "Loi n° 2018-20.pdf"
+    ],
+    "statistics": {
+      "extract": {
+        "total_documents": 6,
+        "by_type": {
+          "pdf": 6
+        },
+        "by_language": {
+          "fr": 6
+        },
+        "total_characters": 178297
+      },
+      "transform": {
+        "total_articles": 261,
+        "by_source": {
+          "jort-journal-officiel-fr-2024-096.pdf": 13,
+          "jort-journal-officiel-fr-2025-061.pdf": 32,
+          "jort-journal-officiel-fr-2025-148.pdf": 188,
+          "Loi n° 2018-20.pdf": 28
+        },
+        "by_language": {
+          "fr": 261
+        },
+        "by_status": {
+          "en_vigueur": 212,
+          "modifie": 33,
+          "abroge": 16
+        },
+        "unique_hashes": 261
+      },
+      "load": {
+        "new_articles": 261,
+        "updated_articles": 0,
+        "skipped_articles": 0,
+        "failed_articles": 0,
+        "total_processed": 261
+      },
+      "collection": {
+        "total_articles": 261,
+        "by_source": {
+          "jort-journal-officiel-fr-2024-096.pdf": 13,
+          "jort-journal-officiel-fr-2025-061.pdf": 32,
+          "jort-journal-officiel-fr-2025-148.pdf": 188,
+          "Loi n° 2018-20.pdf": 28
+        },
+        "by_language": {
+          "fr": 261
+        },
+        "by_status": {
+          "en_vigueur": 212,
+          "modifie": 33,
+          "abroge": 16
+        }
+      }
+    }
+  },
+  {
+    "timestamp": "2026-12-24T19:27:33.973065",
+    "source_files": [
+      "Code des Obligations et des Contrats.pdf",
+      "Code du travail.pdf",
+      "jort-journal-officiel-fr-2024-096.pdf",
+      "jort-journal-officiel-fr-2025-061.pdf",
+      "jort-journal-officiel-fr-2025-148.pdf",
+      "Loi n° 2018-20.pdf"
+    ],
+    "statistics": {
+      "extract": {
+        "total_documents": 6,
+        "by_type": {
+          "pdf": 6
+        },
+        "by_language": {
+          "fr": 6
+        },
+        "total_characters": 178297
+      },
+      "transform": {
+        "total_articles": 274,
+        "by_source": {
+          "jort-journal-officiel-fr-2024-096.pdf": 20,
+          "jort-journal-officiel-fr-2025-061.pdf": 34,
+          "jort-journal-officiel-fr-2025-148.pdf": 191,
+          "Loi n° 2018-20.pdf": 29
+        },
+        "by_language": {
+          "fr": 274
+        },
+        "by_status": {
+          "en_vigueur": 224,
+          "modifie": 33,
+          "abroge": 17
+        },
+        "unique_hashes": 274
+      },
+      "load": {
+        "new_articles": 37,
+        "updated_articles": 0,
+        "skipped_articles": 237,
+        "failed_articles": 0,
+        "total_processed": 274
+      },
+      "collection": {
+        "total_articles": 298,
+        "by_source": {
+          "jort-journal-officiel-fr-2024-096.pdf": 26,
+          "jort-journal-officiel-fr-2025-061.pdf": 45,
+          "jort-journal-officiel-fr-2025-148.pdf": 198,
+          "Loi n° 2018-20.pdf": 29
+        },
+        "by_language": {
+          "fr": 298
+        },
+        "by_status": {
+          "en_vigueur": 245,
+          "modifie": 36,
+          "abroge": 17
+        }
+      }
+    }
+  }
+]
