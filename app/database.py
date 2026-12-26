@@ -3,12 +3,18 @@ Database Models for QanounAI Lawyer Matchmaking
 SQLAlchemy models for lawyers, cases, match requests, and users (authentication)
 """
 from sqlalchemy import create_engine, Column, Integer, String, Text, Float, DateTime, ForeignKey, Boolean, inspect, text
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, relationship
-from datetime import datetime
+from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+from datetime import datetime, timezone
 import uuid
+from pathlib import Path
+from app.config import settings
+from sqlalchemy import URL
 
 Base = declarative_base()
+
+
+def utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class User(Base):
@@ -27,10 +33,11 @@ class User(Base):
     # Authorization
     role = Column(String(50), default="client")  # client, lawyer, admin
     is_active = Column(Boolean, default=True)
+    lawyer_profile_id = Column(Integer, ForeignKey("lawyers.id"), nullable=True)
     
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Relationships
     cases = relationship("Case", back_populates="user")
@@ -85,8 +92,8 @@ class Lawyer(Base):
     accepting_cases = Column(Boolean, default=True, nullable=False)
     
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Relationships
     match_requests = relationship("MatchRequest", back_populates="lawyer")
@@ -149,9 +156,14 @@ class Case(Base):
     # Status
     status = Column(String(50), default="open")  # open, matched, closed
     
+    reviewed_draft = Column(Text)
+    ai_answer = Column(Text)
+    request_key = Column(String(80))
+    request_digest = Column(String(64))
+
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Relationships
     match_requests = relationship("MatchRequest", back_populates="case")
@@ -175,6 +187,7 @@ class Case(Base):
             "risk_level": self.risk_level,
             "needs_lawyer": self.needs_lawyer,
             "ai_summary": self.ai_summary,
+            "reviewed_draft": json.loads(self.reviewed_draft) if self.reviewed_draft else None,
             "cited_articles": json.loads(self.cited_articles) if self.cited_articles else [],
             "status": self.status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
@@ -206,8 +219,8 @@ class MatchRequest(Base):
     lawyer_notes = Column(Text)  # Lawyer's internal notes
     
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Relationships
     case = relationship("Case", back_populates="match_requests")
@@ -233,25 +246,29 @@ class MatchRequest(Base):
 
 
 # Database initialization
-def get_engine(db_path: str = "./data/qanounai.db"):
-    """Create SQLAlchemy engine"""
-    return create_engine(f"sqlite:///{db_path}", echo=False)
+def get_engine(db_path=None):
+    path = Path(db_path or settings.sqlite_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return create_engine(URL.create("sqlite", database=str(path)), echo=False, hide_parameters=True)
 
 
-def init_database(db_path: str = "./data/qanounai.db"):
-    """Initialize database and create all tables (with lightweight SQLite migrations)"""
+def init_database(db_path=None):
     engine = get_engine(db_path)
     Base.metadata.create_all(engine)
-
-    # Ensure existing SQLite `cases` table has `user_id` column for auth ownership
-    inspector = inspect(engine)
-    if "cases" in inspector.get_table_names():
-        case_columns = {col["name"] for col in inspector.get_columns("cases")}
-        if "user_id" not in case_columns:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE cases ADD COLUMN user_id INTEGER REFERENCES users(id)"))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_cases_user_id ON cases (user_id)"))
-
+    additions = {
+        "users": {"lawyer_profile_id": "INTEGER REFERENCES lawyers(id)"},
+        "cases": {"user_id": "INTEGER REFERENCES users(id)", "reviewed_draft": "TEXT",
+                  "ai_answer": "TEXT", "request_key": "VARCHAR(80)", "request_digest": "VARCHAR(64)"},
+    }
+    with engine.begin() as connection:
+        inspector = inspect(connection)
+        for table, columns in additions.items():
+            existing = {col["name"] for col in inspector.get_columns(table)}
+            for name, definition in columns.items():
+                if name not in existing:
+                    connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_cases_user_id ON cases (user_id)"))
+        connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_cases_request ON cases (user_id, request_key)"))
     return engine
 
 

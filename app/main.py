@@ -1,1201 +1,407 @@
-"""
-QanounAI FastAPI Backend - Production Version
-Secure, ETL-powered Tunisian LegalTech platform with Ollama LLM
-"""
+"""FastAPI entry point for the legal workspace and its existing API clients."""
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
+from io import BytesIO
 import json
 import logging
 from pathlib import Path
-from typing import Optional
-from datetime import datetime
-from sqlalchemy.orm import Session
-from fastapi import FastAPI, UploadFile, File, HTTPException, status, Request, Depends
+from secrets import token_urlsafe
+from threading import Lock
+from typing import Annotated
+
+from email_validator import validate_email, EmailNotValidError
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from app import __version__
+from app import __version__, analysis_cache
+from app.auth import JWTManager, PasswordHasher, get_current_user
+from app.brief_export import CaseBriefExporter
 from app.config import settings
-from app.schemas import (
-    ChatRequest,
-    ChatResponse,
-    ContractAnalysisResponse,
-    HealthResponse,
-    IngestResponse,
-    SignupRequest,
-    LoginRequest,
-    AuthResponse
-)
+from app.contract_analyzer import ContractAnalyzer, ContractFileError
+from app.database import Case, Lawyer, User, get_db, init_database
+from app.etl.load import ENCODER, LegalDocumentLoader
+from app.llm import initialize_ollama_client
+from app.matchmaking import LawyerMatcher
 from app.rag import LegalRAG
-from app.triage import LawyerTriageClassifier
-from app.contract_analyzer import ContractAnalyzer
-from app.etl.load import LegalDocumentLoader
-from app.llm import initialize_ollama_client, get_ollama_client
-from app.security import (
-    initialize_api_key_auth,
-    verify_api_key,
-    get_limiter,
-    PDFValidator,
-    PromptInjectionDetector,
-    SecurityHeadersMiddleware,
-    AuditLogger,
-    validate_language,
-    validate_question
-)
+from app.schemas import (AuthResponse, CaseDraft, ChatRequest, ChatResponse, ContractAnalysisResponse,
+                         HealthResponse, IngestResponse, Language, LoginRequest, SignupRequest)
+from app.security import (PDFValidator, PromptInjectionDetector, SecurityHeadersMiddleware,
+                          get_limiter, initialize_api_key_auth, validate_question, verify_api_key)
 
-# Configure logging
-logging.basicConfig(
-    level=getattr(logging, settings.log_level.upper()),
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
 logger = logging.getLogger(__name__)
-
-# Initialize FastAPI app
-app = FastAPI(
-    title="QanounAI Legal API",
-    description=(
-        "Production-ready Tunisian LegalTech RAG Backend with Ollama LLM, "
-        "article-based retrieval, strict citation enforcement, and lawyer triage classifier."
-    ),
-    version=__version__,
-    docs_url="/docs",
-    redoc_url="/redoc"
-)
-
-# Add security headers middleware
-app.add_middleware(SecurityHeadersMiddleware)
-
-# Configure CORS (use specific origins in production)
-allowed_origins = settings.cors_origins.split(",") if hasattr(settings, 'cors_origins') else ["*"]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Rate limiting
+logging.basicConfig(level=settings.log_level.upper())
 limiter = get_limiter()
+inference_slot = Lock()
+etl_slot = Lock()
+rag_system = None
+contract_analyzer = None
+loader = None
+ollama_client = None
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    global loader, rag_system, contract_analyzer, ollama_client
+    from starlette.concurrency import run_in_threadpool
+    await run_in_threadpool(init_database)
+    initialize_api_key_auth(api_keys=[key.strip() for key in settings.admin_api_keys.split(",") if key.strip()])
+
+    def initialize():
+        global loader, rag_system, contract_analyzer, ollama_client
+        try:
+            loader = LegalDocumentLoader()
+        except Exception as exc:
+            logger.warning("Index indisponible (%s)", type(exc).__name__)
+        try:
+            ollama_client = initialize_ollama_client(
+                settings.ollama_base_url, chat_model_override=settings.ollama_chat_model_override,
+            )
+        except RuntimeError:
+            logger.warning("Modèle Ollama indisponible au démarrage")
+        if loader is not None and ollama_client is not None:
+            rag_system = LegalRAG(loader, ollama_client)
+            contract_analyzer = ContractAnalyzer(rag_system, ollama_client)
+    await run_in_threadpool(initialize)
+    yield
+    loader = rag_system = contract_analyzer = ollama_client = None
+
+
+app = FastAPI(title="9anounAI Legal API", version=__version__, lifespan=lifespan)
 app.state.limiter = limiter
+app.add_middleware(SecurityHeadersMiddleware)
+origins = [origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()]
+if origins:
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials="*" not in origins,
+                       allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
+
+
+@app.middleware("http")
+async def no_api_cache(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 @app.exception_handler(RateLimitExceeded)
 async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
-    """Handle rate limit exceeded"""
-    return JSONResponse(
-        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        content={"detail": "Rate limit exceeded. Please try again later."}
-    )
-
-# Initialize core services (will be set in startup)
-rag_system: Optional[LegalRAG] = None
-triage_classifier: Optional[LawyerTriageClassifier] = None
-contract_analyzer: Optional[ContractAnalyzer] = None
-loader: Optional[LegalDocumentLoader] = None
+    return JSONResponse(status_code=429, content={"detail": "rate_limit"})
 
 
-@app.on_event("startup")
-async def startup_event():
-    """Initialize services on startup"""
-    global rag_system, triage_classifier, contract_analyzer, loader
-    
-    logger.info("=" * 70)
-    logger.info("Starting QanounAI Legal API (Production Mode)")
-    logger.info("=" * 70)
-    
-    try:
-        # Initialize Ollama client
-        logger.info("Initializing Ollama LLM client...")
-        ollama_client = initialize_ollama_client(
-            base_url=settings.ollama_base_url,
-            chat_model_override=settings.ollama_chat_model_override,
-            embedding_model_override=settings.ollama_embedding_model_override
-        )
-        
-        model_info = ollama_client.get_model_info()
-        logger.info(f"✓ Ollama initialized: {model_info['chat_model']}")
-        
-        # Initialize API key authentication
-        logger.info("Initializing API key authentication...")
-        api_keys = []
-        if hasattr(settings, 'admin_api_keys') and settings.admin_api_keys:
-            api_keys = settings.admin_api_keys.split(",")
-        initialize_api_key_auth(api_keys=api_keys)
-        logger.info("✓ API key auth initialized")
-        
-        # Initialize services
-        logger.info("Initializing RAG system...")
-        rag_system = LegalRAG()
-        
-        logger.info("Initializing triage classifier...")
-        triage_classifier = LawyerTriageClassifier()
-        
-        logger.info("Initializing contract analyzer...")
-        contract_analyzer = ContractAnalyzer()
-        
-        logger.info("Initializing document loader...")
-        loader = LegalDocumentLoader()
-        
-        # Check database status
-        stats = loader.get_collection_stats()
-        if stats["total_articles"] == 0:
-            logger.warning(
-                "⚠️  No articles indexed! Run ETL pipeline: python scripts/run_etl.py"
-            )
-        else:
-            logger.info(f"✓ Database ready with {stats['total_articles']} articles")
-        
-        logger.info("=" * 70)
-        logger.info("QanounAI API startup complete ✓")
-        logger.info("=" * 70)
-    
-    except Exception as e:
-        logger.error(f"❌ Startup failed: {e}", exc_info=True)
-        raise
+@app.exception_handler(RequestValidationError)
+async def validation_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": [
+        {"loc": list(issue["loc"]), "type": issue["type"]} for issue in exc.errors()
+    ]})
 
 
-@app.get("/", tags=["Root"])
-async def root():
-    """Root endpoint with API information"""
-    return {
-        "name": "QanounAI Legal API",
-        "version": __version__,
-        "description": "Production-ready Tunisian LegalTech RAG Backend with Ollama",
-        "docs": "/docs",
-        "health": "/api/health",
-        "status": "operational"
-    }
+@app.get("/")
+def root():
+    return {"name": "9anounAI Legal API", "version": __version__, "docs": "/docs",
+            "health": "/api/health", "status": "operational"}
 
 
-@app.get(
-    "/api/health",
-    response_model=HealthResponse,
-    tags=["Health"],
-    summary="API Health Check",
-    description="Check API status, database connection, Ollama status, and indexed articles count"
-)
-@limiter.limit("30/minute")
-async def health_check(request: Request):
-    """
-    Health check endpoint
-    Returns API status, database statistics, and Ollama model info
-    """
-    try:
-        # Get database stats
-        stats = loader.get_collection_stats()
-        
-        # Get Ollama info
-        ollama = get_ollama_client()
-        model_info = ollama.get_model_info()
-        
-        # Get last ETL run info
-        last_etl = loader.get_last_etl_run()
-        
-        return HealthResponse(
-            status="healthy",
-            indexed_articles=stats["total_articles"],
-            database_ready=stats["total_articles"] > 0,
-            version=__version__,
-            ollama_model=model_info["chat_model"],
-            embedding_model=model_info["embedding_model"],
-            last_etl_run=last_etl["timestamp"] if last_etl else None
-        )
-    
-    except Exception as e:
-        logger.error(f"Health check failed: {e}")
-        return HealthResponse(
-            status="unhealthy",
-            indexed_articles=0,
-            database_ready=False,
-            version=__version__,
-            ollama_model="unavailable",
-            embedding_model="unavailable"
-        )
+@app.get("/api/health", response_model=HealthResponse)
+def health_check():
+    stats = loader.get_collection_stats() if loader is not None else {"total_articles": 0}
+    count = stats["total_articles"]
+    model_ready = ollama_client is not None and ollama_client.health_check()
+    last_run = loader.get_last_etl_run() if loader is not None else None
+    return HealthResponse(status="healthy" if count and model_ready else "unhealthy",
+                          indexed_articles=count, database_ready=count > 0, version=__version__,
+                          ollama_model=ollama_client.chat_model if ollama_client else None,
+                          embedding_model=ENCODER if loader else None,
+                          last_etl_run=last_run["timestamp"] if last_run else None)
 
 
-# ========================================================================
-# AUTHENTICATION ENDPOINTS - User Signup, Login, Profile
-# ========================================================================
-
-from app.auth import PasswordHasher, JWTManager, get_current_user as get_current_user_dep, verify_case_ownership
-from app.database import User, get_db
-from email_validator import validate_email, EmailNotValidError
+def normalized_email(raw):
+    return validate_email(raw, check_deliverability=False).normalized.casefold()
 
 
-@app.post(
-    "/api/auth/signup",
-    response_model=AuthResponse,
-    tags=["Authentication"],
-    summary="User Signup",
-    description="Create a new user account with email and password"
-)
+def auth_response(user):
+    return AuthResponse(user=user.to_dict(), access_token=JWTManager.create_access_token(
+        user_id=user.id, email=user.email, role=user.role))
+
+
+@app.post("/api/auth/signup", response_model=AuthResponse)
 @limiter.limit("5/hour")
-async def signup(request: Request, signup_data: SignupRequest, db: Session = Depends(get_db)):
-    """
-    User registration endpoint
-    
-    - Validates email format and uniqueness
-    - Requires minimum 8-character password
-    - Hashes password with bcrypt (never stores plaintext)
-    - Returns user profile + JWT access token
-    - Password hash is NEVER included in response
-    """
+def signup(request: Request, signup_data: SignupRequest, db: Session = Depends(get_db)):
     try:
-        # Validate email format
-        try:
-            email_info = validate_email(signup_data.email, check_deliverability=False)
-            email = email_info.normalized
-        except EmailNotValidError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid email format: {str(e)}"
-            )
-        
-        # Check if email already exists
-        existing_user = db.query(User).filter(User.email == email).first()
-        if existing_user:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Email already registered"
-            )
-        
-        # Validate password strength
-        if len(signup_data.password) < 8:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Password must be at least 8 characters long"
-            )
-        
-        # Hash password
-        password_hash = PasswordHasher.hash_password(signup_data.password)
-        
-        # Create new user
-        new_user = User(
-            email=email,
-            password_hash=password_hash,
-            full_name=signup_data.full_name,
-            role="client",  # Default role
-            is_active=True
-        )
-        
-        db.add(new_user)
+        email = normalized_email(signup_data.email)
+    except EmailNotValidError:
+        raise HTTPException(400, "invalid_email") from None
+    name = signup_data.full_name.strip()
+    if len(name) < 2 or len(signup_data.password.encode()) > 72:
+        raise HTTPException(422, "invalid_signup")
+    user = User(email=email, full_name=name, role="client", is_active=True,
+                password_hash=PasswordHasher.hash_password(signup_data.password))
+    db.add(user)
+    try:
         db.commit()
-        db.refresh(new_user)
-        
-        # Generate JWT token
-        access_token = JWTManager.create_access_token(
-            user_id=new_user.id,
-            email=new_user.email,
-            role=new_user.role
-        )
-        
-        logger.info(f"New user registered: {email} (ID: {new_user.id})")
-        
-        # Return user profile (without password_hash) and token
-        return AuthResponse(
-            user=new_user.to_dict(include_password_hash=False),
-            access_token=access_token,
-            token_type="bearer",
-            expires_in=3600
-        )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Signup error: {e}", exc_info=True)
+    except IntegrityError:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to create user account"
-        )
+        raise HTTPException(409, "email_exists") from None
+    return auth_response(user)
 
 
-@app.post(
-    "/api/auth/login",
-    response_model=AuthResponse,
-    tags=["Authentication"],
-    summary="User Login",
-    description="Authenticate with email and password, receive JWT token"
-)
+@app.post("/api/auth/login", response_model=AuthResponse)
 @limiter.limit("10/minute")
-async def login(request: Request, login_data: LoginRequest, db: Session = Depends(get_db)):
-    """
-    User login endpoint
-    
-    - Verifies email and password
-    - Returns JWT access token (60 min expiry)
-    - Password hash is NEVER included in response
-    """
+def login(request: Request, login_data: LoginRequest, db: Session = Depends(get_db)):
     try:
-        # Find user by email
-        user = db.query(User).filter(User.email == login_data.email).first()
-        
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password"
-            )
-        
-        # Verify password
-        if not PasswordHasher.verify_password(login_data.password, user.password_hash):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password"
-            )
-        
-        # Check if account is active
-        if not user.is_active:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Account is inactive. Contact support."
-            )
-        
-        # Generate JWT token
-        access_token = JWTManager.create_access_token(
-            user_id=user.id,
-            email=user.email,
-            role=user.role
-        )
-        
-        logger.info(f"User logged in: {user.email} (ID: {user.id})")
-        
-        # Return user profile (without password_hash) and token
-        return AuthResponse(
-            user=user.to_dict(include_password_hash=False),
-            access_token=access_token,
-            token_type="bearer",
-            expires_in=3600
-        )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Login error: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Login failed"
-        )
+        email = normalized_email(login_data.email)
+    except EmailNotValidError:
+        raise HTTPException(401, "bad_credentials") from None
+    user = db.query(User).filter(func.lower(User.email) == email).first()
+    if not user or len(login_data.password.encode()) > 72 or not PasswordHasher.verify_password(
+        login_data.password, user.password_hash
+    ):
+        raise HTTPException(401, "bad_credentials")
+    if not user.is_active:
+        raise HTTPException(403, "inactive_account")
+    return auth_response(user)
 
 
-@app.get(
-    "/api/auth/me",
-    tags=["Authentication"],
-    summary="Get Current User Profile",
-    description="Get the authenticated user's profile information"
-)
+@app.get("/api/auth/me")
 @limiter.limit("30/minute")
-async def get_me(
-    request: Request,
-    current_user: User = Depends(get_current_user_dep),
-    db: Session = Depends(get_db)
-):
-    """
-    Get current user profile (requires authentication)
-    
-    - Requires valid JWT token in Authorization header
-    - Returns user profile (password_hash excluded)
-    """
+def me(request: Request, user: User = Depends(get_current_user)):
+    return {"user": user.to_dict()}
+
+
+def analyze_question(question, language, context=None):
+    if rag_system is None:
+        raise HTTPException(503, "analysis_unavailable")
+    if not inference_slot.acquire(blocking=False):
+        raise HTTPException(429, "model_busy")
     try:
-        return {
-            "user": current_user.to_dict(include_password_hash=False)
-        }
-    except Exception as e:
-        logger.error(f"Get profile error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to retrieve user profile"
-        )
+        return rag_system.answer_question(question, language, context)
+    except (RuntimeError, ValueError):
+        logger.warning("Legal analysis service failed")
+        raise HTTPException(503, "analysis_unavailable") from None
+    finally:
+        inference_slot.release()
 
 
-@app.post(
-    "/api/chat",
-    response_model=ChatResponse,
-    tags=["Legal Q&A"],
-    summary="Ask Legal Question",
-    description=(
-        "Submit a legal question and receive a grounded answer with exact article citations. "
-        "Uses Ollama LLM with strict grounding. Includes automatic triage to determine if lawyer consultation is needed."
-    )
-)
+@app.post("/api/chat", response_model=ChatResponse)
 @limiter.limit("10/minute")
-async def chat(request: Request, chat_request: ChatRequest):
-    """
-    Main legal Q&A endpoint with Ollama LLM
-    
-    - Validates and sanitizes input
-    - Retrieves relevant Tunisian legal articles
-    - Generates grounded answer with strict citations
-    - Classifies risk level and determines lawyer need
-    - Auto-generates case brief if escalation required
-    - Logs access (never logs question content for privacy)
-    """
-    try:
-        # Validate language
-        language = validate_language(chat_request.language)
-        
-        # Sanitize question (prompt injection detection)
-        question = validate_question(chat_request.question)
-        
-        logger.info(f"Chat request from {request.client.host}: lang={language}, len={len(question)}")
-        
-        # Step 1: RAG - Retrieve and generate answer
-        try:
-            rag_result = rag_system.answer_question(
-                question=question,
-                language=language
-            )
-        except RuntimeError as e:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"LLM service error: {str(e)}"
-            )
-        
-        answer = rag_result["answer"]
-        citations = rag_result["citations"]
-        
-        # Step 2: Triage - Classify risk and determine lawyer need
-        try:
-            triage_result = triage_classifier.analyze(
-                question=question,
-                citations=citations
-            )
-        except RuntimeError as e:
-            logger.error(f"Triage failed: {e}")
-            # Fallback: recommend lawyer consultation
-            triage_result = {
-                "risk_level": "medium",
-                "needs_lawyer": True,
-                "recommended_specialty": None,
-                "case_brief": None
-            }
-        
-        # Build response
-        response = ChatResponse(
-            answer=answer,
-            citations=citations,
-            risk_level=triage_result["risk_level"],
-            needs_lawyer=triage_result["needs_lawyer"],
-            recommended_specialty=triage_result["recommended_specialty"],
-            case_brief=triage_result["case_brief"],
-            disclaimer=settings.legal_disclaimer
-        )
-        
-        # Audit log (never logs question content)
-        AuditLogger.log_legal_query(
-            client_ip=request.client.host,
-            question_length=len(question),
-            language=language,
-            risk_level=response.risk_level,
-            needs_lawyer=response.needs_lawyer,
-            citations_count=len(citations)
-        )
-        
-        logger.info(
-            f"Chat response: risk={response.risk_level}, "
-            f"needs_lawyer={response.needs_lawyer}, "
-            f"citations={len(citations)}"
-        )
-        
-        return response
-    
-    except HTTPException:
-        raise
-    
-    except Exception as e:
-        logger.error(f"Chat endpoint error: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error processing question: {str(e)}"
-        )
+def chat(request: Request, response: Response, chat_request: ChatRequest):
+    question = validate_question(chat_request.question)
+    context = chat_request.context
+    if context:
+        context = PromptInjectionDetector.sanitize_input(context, raise_on_suspicious=True)
+    result = analyze_question(question, chat_request.language, context)
+    session = request.cookies.get(analysis_cache.COOKIE) or token_urlsafe(24)
+    ref = analysis_cache.remember(session, question, chat_request.language, settings.chroma_collection, result)
+    response.set_cookie(analysis_cache.COOKIE, session, httponly=True, samesite="strict",
+                        secure=request.url.scheme == "https", max_age=analysis_cache.TTL, path="/api")
+    return ChatResponse(**result, analysis_ref=ref, disclaimer=settings.legal_disclaimer)
 
 
-@app.post(
-    "/api/analyze-contract",
-    response_model=ContractAnalysisResponse,
-    tags=["Contract Analysis"],
-    summary="Analyze Contract PDF",
-    description=(
-        "Upload a contract PDF to analyze clauses for legal compliance. "
-        "Validates PDF file (magic bytes, size limit). "
-        "Flags problematic clauses with severity (green/yellow/red), "
-        "cites relevant articles, and suggests revisions."
-    )
-)
+@app.post("/api/analyze-contract", response_model=ContractAnalysisResponse)
 @limiter.limit("5/minute")
-async def analyze_contract(
-    request: Request,
-    file: UploadFile = File(..., description="Contract PDF file to analyze")
-):
-    """
-    Contract analysis endpoint with security validation
-    
-    - Validates PDF file (magic bytes, 10MB limit, filename sanitization)
-    - Extracts text from PDF
-    - Splits into clauses
-    - Analyzes each clause with Ollama + legal DB
-    - Flags abusive or non-compliant clauses
-    - Provides revision suggestions
-    - Never logs contract content (privacy by design)
-    """
+def analyze_contract(request: Request, file: UploadFile = File(...)):
+    data = file.file.read(PDFValidator.MAX_FILE_SIZE + 1)
+    PDFValidator.validate_pdf(data, file.filename or "")
+    if contract_analyzer is None:
+        raise HTTPException(503, "analysis_unavailable")
+    if not inference_slot.acquire(blocking=False):
+        raise HTTPException(429, "model_busy")
     try:
-        logger.info(f"Contract analysis from {request.client.host}: {file.filename}")
-        
-        # Read file content
-        file_content = await file.read()
-        
-        # Validate PDF file (security check)
-        PDFValidator.validate_pdf(file_content, file.filename)
-        
-        # Reset file pointer for analysis
-        from io import BytesIO
-        pdf_stream = BytesIO(file_content)
-        
-        # Analyze contract
-        try:
-            analysis_result = contract_analyzer.analyze_contract(pdf_stream)
-        except RuntimeError as e:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Analysis service error: {str(e)}"
-            )
-        
-        # Build response
-        response = ContractAnalysisResponse(
-            flagged_clauses=analysis_result["flagged_clauses"],
-            overall_risk=analysis_result["overall_risk"],
-            summary=analysis_result["summary"],
-            disclaimer=settings.legal_disclaimer
-        )
-        
-        # Audit log (never logs contract content)
-        AuditLogger.log_contract_analysis(
-            client_ip=request.client.host,
-            filename=file.filename,
-            file_size=len(file_content),
-            risk_level=response.overall_risk,
-            flagged_clauses=len(response.flagged_clauses)
-        )
-        
-        logger.info(
-            f"Contract analysis complete: {len(response.flagged_clauses)} issues, "
-            f"risk={response.overall_risk}"
-        )
-        
-        return response
-    
-    except HTTPException:
-        raise
-    
-    except Exception as e:
-        logger.error(f"Contract analysis error: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error analyzing contract: {str(e)}"
-        )
+        result = contract_analyzer.analyze_contract(BytesIO(data))
+    except ContractFileError as exc:
+        raise HTTPException(422, exc.code) from None
+    finally:
+        inference_slot.release()
+    return ContractAnalysisResponse(**result, disclaimer=settings.legal_disclaimer)
 
 
-@app.get(
-    "/api/etl/status",
-    tags=["Admin"],
-    summary="ETL Pipeline Status",
-    description="Get status of last ETL run and database statistics (requires API key)"
-)
-@limiter.limit("20/minute")
-async def etl_status(
-    request: Request,
-    authenticated: bool = Depends(verify_api_key)
-):
-    """
-    ETL status endpoint (admin only)
-    
-    Returns:
-    - Last ETL run timestamp and statistics
-    - Article counts by source, language, status
-    - Active Ollama model information
-    """
-    try:
-        # Get collection stats
-        stats = loader.get_collection_stats()
-        
-        # Get last ETL run
-        last_run = loader.get_last_etl_run()
-        
-        # Get Ollama info
-        ollama = get_ollama_client()
-        model_info = ollama.get_model_info()
-        
-        return {
-            "last_etl_run": last_run,
-            "database_stats": stats,
-            "ollama_models": model_info,
-            "timestamp": datetime.utcnow().isoformat()
-        }
-    
-    except Exception as e:
-        logger.error(f"ETL status error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error retrieving ETL status: {str(e)}"
-        )
-
-
-@app.post(
-    "/api/ingest",
-    response_model=IngestResponse,
-    tags=["Admin"],
-    summary="Re-index Legal Database",
-    description=(
-        "Admin endpoint to re-index legal articles from /data/ directory. "
-        "Use after adding new lawyer-verified legal documents. "
-        "Requires API key authentication."
-    )
-)
-@limiter.limit("5/hour")
-async def ingest_data(
-    request: Request,
-    reset: bool = False,
-    authenticated: bool = Depends(verify_api_key)
-):
-    """
-    Data ingestion endpoint (admin only, requires API key)
-    
-    - Loads all legal documents from /data/ directory
-    - Chunks by article boundaries
-    - Indexes in ChromaDB with full metadata
-    - Optionally resets existing data
-    """
-    try:
-        logger.info(f"Ingestion request from {request.client.host}: reset={reset}")
-        
-        # Import here to avoid circular dependency
-        from app.etl.extract import LegalDocumentExtractor
-        from app.etl.transform import LegalDocumentTransformer
-        
-        # Get data directory path
-        data_dir = Path("./data/raw")
-        
-        if not data_dir.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Data directory not found: {data_dir}"
-            )
-        
-        # Run ETL pipeline
-        start_time = datetime.now()
-        
-        # Extract
-        extractor = LegalDocumentExtractor(raw_data_dir=str(data_dir))
-        extracted_docs = extractor.extract_all()
-        
-        if not extracted_docs:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No documents found in data directory"
-            )
-        
-        # Transform
-        transformer = LegalDocumentTransformer(processed_data_dir="./data/processed")
-        articles = transformer.transform_all(extracted_docs)
-        
-        if not articles:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No articles extracted from documents"
-            )
-        
-        # Load
-        if reset:
-            loader.reset_collection()
-        
-        load_stats = loader.load_articles(articles, force_update=False)
-        
-        # Save audit log
-        source_files = [doc.metadata.get('filename', 'unknown') for doc in extracted_docs]
-        loader.save_audit_log(
-            {
-                "extract": extractor.get_extraction_stats(extracted_docs),
-                "transform": transformer.get_transform_stats(articles),
-                "load": load_stats
-            },
-            source_files
-        )
-        
-        duration = (datetime.now() - start_time).total_seconds()
-        
-        # Audit log
-        AuditLogger.log_etl_run(
-            operation="ingest_api",
-            articles_processed=load_stats["total_processed"],
-            new_articles=load_stats["new_articles"],
-            updated_articles=load_stats["updated_articles"],
-            duration_seconds=duration
-        )
-        
-        response = IngestResponse(
-            success=True,
-            message=f"Successfully indexed {load_stats['new_articles']} new articles",
-            articles_indexed=load_stats["new_articles"] + load_stats["updated_articles"],
-            sources_processed=source_files
-        )
-        
-        logger.info(f"Ingestion complete: {response.articles_indexed} articles indexed in {duration:.2f}s")
-        
-        return response
-    
-    except HTTPException:
-        raise
-    
-    except Exception as e:
-        logger.error(f"Ingestion error: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error during ingestion: {str(e)}"
-        )
-
-
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    """Global exception handler for unhandled errors"""
-    logger.error(f"Unhandled exception from {request.client.host}: {exc}", exc_info=True)
-    return JSONResponse(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={
-            "detail": "An unexpected error occurred. Please try again later.",
-            "type": type(exc).__name__
-        }
-    )
-
-
-# ========================================================================
-# MATCHMAKING ENDPOINTS - Lawyer Discovery & Case Matching
-# ========================================================================
-
-from app.database import init_database, Lawyer, Case
-from app.matchmaking import LawyerMatcher
-from pydantic import BaseModel, Field
-
-# Initialize database on startup
-@app.on_event("startup")
-async def init_matchmaking_db():
-    """Initialize matchmaking database"""
-    logger.info("Initializing matchmaking database...")
-    init_database()
-    logger.info("✓ Matchmaking database ready")
-
-
-# Request/Response schemas
-class MatchmakingRequest(BaseModel):
-    """Request to create a case and match with a lawyer"""
-    question: str = Field(..., min_length=10, max_length=2000)
-    language: str = Field(default="fr", pattern="^(fr|ar|en)$")
-    user_name: Optional[str] = Field(None, max_length=200)
-    user_email: Optional[str] = Field(None, max_length=200)
-    user_phone: Optional[str] = Field(None, max_length=50)
-    city_preference: Optional[str] = Field(None, max_length=100)
-    lawyer_id: Optional[int] = None  # Specific lawyer ID (optional)
-
-
-class LawyerFilterRequest(BaseModel):
-    """Request to filter lawyers"""
-    specialty: Optional[str] = None
-    city: Optional[str] = None
-    limit: int = Field(default=20, ge=1, le=100)
-
-
-@app.get("/api/lawyers", tags=["Matchmaking"])
+@app.get("/api/lawyers")
 @limiter.limit("30/minute")
-async def get_lawyers(
-    request: Request,
-    specialty: Optional[str] = None,
-    city: Optional[str] = None,
-    limit: int = 20,
-    db: Session = Depends(get_db)
-):
-    """
-    Get list of verified lawyers with optional filters
-    
-    **Filters:**
-    - `specialty`: Filter by specialty (e.g., "Droit du Travail", "Droit Fiscal")
-    - `city`: Filter by city (e.g., "Tunis", "Sousse")
-    - `limit`: Maximum number of results (default: 20, max: 100)
-    
-    **Returns:** List of lawyer profiles with contact info and specialties
-    """
-    try:
-        matcher = LawyerMatcher(db)
-        lawyers = matcher.find_lawyers(
-            specialty=specialty,
-            city=city,
-            verified_only=True,
-            accepting_only=True,
-            limit=min(limit, 100)
-        )
-        
-        return {
-            "count": len(lawyers),
-            "lawyers": [lawyer.to_dict() for lawyer in lawyers],
-            "filters_applied": {
-                "specialty": specialty,
-                "city": city
-            }
-        }
-    
-    except Exception as e:
-        logger.error(f"Lawyer search failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to search lawyers: {str(e)}"
-        )
+def get_lawyers(request: Request, specialty: str | None = None, city: str | None = None,
+                limit: Annotated[int, Query(ge=1, le=100)] = 20, db: Session = Depends(get_db)):
+    lawyers = LawyerMatcher(db).find_lawyers(specialty=specialty, city=city, limit=limit)
+    return {"count": len(lawyers), "lawyers": [lawyer.to_dict() for lawyer in lawyers],
+            "filters_applied": {"specialty": specialty, "city": city}}
 
 
-@app.post("/api/matchmaking/request", tags=["Matchmaking"])
+class MatchmakingRequest(BaseModel):
+    question: str = Field(min_length=10, max_length=2000)
+    language: Language = "fr"
+    user_name: str | None = Field(default=None, max_length=200)
+    user_email: str | None = Field(default=None, max_length=200)
+    user_phone: str | None = Field(default=None, max_length=50)
+    city_preference: str | None = Field(default=None, max_length=100)
+    lawyer_id: int | None = None
+    analysis_ref: str | None = Field(default=None, max_length=100)
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{16,80}$")
+    draft: CaseDraft | None = None
+    include_ai_summary: bool = True
+
+
+def match_response(case, match, request):
+    origin = str(request.base_url).rstrip("/")
+    return {"case_id": case.id, "share_token": case.share_token,
+            "case": case.to_dict(include_share_token=True), "match": match.to_dict(),
+            "ai_analysis": {"answer": case.ai_answer or case.ai_summary, "risk_level": case.risk_level,
+                            "needs_lawyer": case.needs_lawyer, "recommended_specialty": case.detected_specialty},
+            "share_link": f"{origin}/api/matchmaking/share/{case.share_token}",
+            "pdf_export_url": f"{origin}/api/matchmaking/cases/{case.id}/export-pdf"}
+
+
+@app.post("/api/matchmaking/request")
 @limiter.limit("10/hour")
-async def create_matchmaking_request(
-    request: Request,
-    match_request: MatchmakingRequest,
-    current_user: User = Depends(get_current_user_dep),
-    db: Session = Depends(get_db)
-):
-    """
-    Create a case and match with a lawyer
-    
-    **Process:**
-    1. Run AI triage on the question
-    2. Create a case linked to the authenticated user with triage results + citations
-    3. Find best matching lawyer (or use specified lawyer_id)
-    4. Create match request
-    5. Return case details with share token and PDF export URL
-    
-    **Requires:** JWT Bearer authentication
-    
-    **Returns:** Case details, matched lawyer, share token, and PDF export link
-    """
+def create_matchmaking_request(request: Request, match_request: MatchmakingRequest,
+                               user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    payload = match_request
+    question = validate_question(payload.question)
+    existing = None
+    digest = None
+    if payload.request_id:
+        digest = sha256(payload.model_dump_json(exclude={"analysis_ref", "request_id"}).encode()).hexdigest()
+        existing = db.query(Case).filter_by(user_id=user.id, request_key=payload.request_id).first()
+    if existing:
+        if existing.request_digest != digest:
+            raise HTTPException(409, "request_changed")
+        return match_response(existing, existing.match_requests[0], request)
+
+    selected = db.get(Lawyer, payload.lawyer_id) if payload.lawyer_id else None
+    if payload.lawyer_id and (not selected or not selected.verified or not selected.accepting_cases):
+        raise HTTPException(404, "lawyer_unavailable")
+    if selected and payload.city_preference and selected.city.casefold() != payload.city_preference.casefold():
+        raise HTTPException(422, "lawyer_city_mismatch")
+    # End the read transaction before model inference. Recheck eligibility before the write.
+    db.rollback()
+    analysis = analysis_cache.recover(payload.analysis_ref, request.cookies.get(analysis_cache.COOKIE),
+                                      question, payload.language, settings.chroma_collection)
+    if analysis is None:
+        analysis = analyze_question(question, payload.language)
+    matcher = LawyerMatcher(db)
     try:
-        # Validate question
-        validate_question(match_request.question)
-        
-        # Run AI analysis
-        logger.info(f"Running AI analysis for matchmaking request: {match_request.question[:50]}...")
-        
-        # Get RAG answer with citations
-        rag_result = rag_system.answer_question(
-            question=match_request.question,
-            language=match_request.language
-        )
-        
-        # Get triage classification
-        triage_result = triage_classifier.analyze(
-            question=match_request.question,
-            citations=rag_result["citations"]
-        )
-        
-        # Convert Citation objects to dicts for JSON serialization
-        citations_dict = []
-        for citation in rag_result["citations"]:
-            if hasattr(citation, "dict"):
-                citations_dict.append(citation.dict())
-            elif isinstance(citation, dict):
-                citations_dict.append(citation)
-            else:
-                # Fallback: extract attributes manually
-                citations_dict.append({
-                    "source": getattr(citation, "source", ""),
-                    "article_number": getattr(citation, "article_number", ""),
-                    "text": getattr(citation, "text", ""),
-                    "relevance": getattr(citation, "relevance", "")
-                })
-        
-        # Create case linked to authenticated user
-        matcher = LawyerMatcher(db)
+        selected = db.get(Lawyer, payload.lawyer_id) if payload.lawyer_id else None
+        if payload.lawyer_id and (not selected or not selected.verified or not selected.accepting_cases):
+            raise HTTPException(404, "lawyer_unavailable")
         case = matcher.create_case(
-            original_question=match_request.question,
-            language=match_request.language,
-            triage_result=triage_result,
-            citations=citations_dict,
-            user_id=current_user.id,
-            user_name=match_request.user_name or current_user.full_name,
-            user_email=match_request.user_email or current_user.email,
-            user_phone=match_request.user_phone
+            original_question=question, language=payload.language, triage_result=analysis,
+            citations=[c.model_dump(exclude_none=True) for c in analysis["citations"]],
+            user_id=user.id, user_name=payload.user_name or user.full_name, user_email=payload.user_email or user.email,
+            user_phone=payload.user_phone,
         )
-        
-        # Find lawyer
-        if match_request.lawyer_id:
-            # Use specified lawyer
-            lawyer = db.query(Lawyer).filter(Lawyer.id == match_request.lawyer_id).first()
-            if not lawyer:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Lawyer with ID {match_request.lawyer_id} not found"
-                )
-            
-            match = matcher.create_match_request(case, lawyer)
-        else:
-            # Find best match
-            best_matches = matcher.find_best_match(
-                case,
-                city_preference=match_request.city_preference,
-                top_n=1
-            )
-            
-            if not best_matches:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="No suitable lawyers found for this case"
-                )
-            
-            best_match = best_matches[0]
-            match = matcher.create_match_request(
-                case,
-                best_match["lawyer"],
-                match_reason=best_match["reason"]
-            )
-        
-        # Build response with share token and PDF export URL
-        base_url = str(request.base_url).rstrip('/')
-        
-        response = {
-            "case_id": case.id,
-            "share_token": case.share_token,
-            "case": case.to_dict(include_share_token=True),
-            "match": match.to_dict(),
-            "ai_analysis": {
-                "answer": rag_result["answer"],
-                "risk_level": triage_result["risk_level"],
-                "needs_lawyer": triage_result["needs_lawyer"],
-                "recommended_specialty": triage_result.get("recommended_specialty")
-            },
-            "share_link": f"{base_url}/api/matchmaking/share/{case.share_token}",
-            "pdf_export_url": f"{base_url}/api/matchmaking/cases/{case.id}/export-pdf"
-        }
-        
-        # Audit log
-        AuditLogger.log_matchmaking_request(
-            request=request,
-            case_id=case.id,
-            lawyer_id=match.lawyer_id,
-            specialty=case.detected_specialty,
-            risk_level=case.risk_level
-        )
-        
-        return response
-    
-    except HTTPException:
+        case.reviewed_draft = payload.draft.model_dump_json() if payload.draft else None
+        case.request_key, case.request_digest = payload.request_id, digest
+        case.ai_answer = analysis["answer"] if payload.include_ai_summary else None
+        if not payload.include_ai_summary:
+            case.ai_summary = None
+        if selected is None:
+            candidates = matcher.find_best_match(case, city_preference=payload.city_preference, top_n=1)
+            if not candidates:
+                raise HTTPException(404, "lawyer_unavailable")
+            selected = candidates[0]["lawyer"]
+        match = matcher.create_match_request(case, selected)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        previous = db.query(Case).filter_by(user_id=user.id, request_key=payload.request_id).first() if payload.request_id else None
+        if previous and previous.request_digest == digest:
+            return match_response(previous, previous.match_requests[0], request)
+        raise HTTPException(409, "request_conflict") from None
+    except Exception:
+        db.rollback()
         raise
-    except Exception as e:
-        logger.error(f"Matchmaking request failed: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Matchmaking failed: {str(e)}"
-        )
+    return match_response(case, match, request)
 
 
-@app.get("/api/matchmaking/cases/{case_id}", tags=["Matchmaking"])
-@limiter.limit("60/minute")
-async def get_case(
-    request: Request,
-    case_id: int,
-    current_user: User = Depends(get_current_user_dep),
-    db: Session = Depends(get_db)
-):
-    """
-    Get case details by ID
-    
-    **Requires:** JWT Bearer authentication (clients can only access their own cases; lawyers/admins can access any)
-    
-    **Returns:** Full case details including matches and citations
-    """
-    try:
-        case = db.query(Case).filter(Case.id == case_id).first()
-        
-        if not case:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Case #{case_id} not found"
-            )
-        
-        if not verify_case_ownership(case.user_id, current_user):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied: you do not have permission to view this case"
-            )
-        
-        # Get associated matches
-        matches = [match.to_dict() for match in case.match_requests]
-        
-        response = {
-            "case": case.to_dict(include_share_token=True),
-            "matches": matches
-        }
-        
-        return response
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Get case failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retrieve case: {str(e)}"
-        )
-
-
-@app.get("/api/matchmaking/cases/{case_id}/export-pdf", tags=["Matchmaking"])
-@limiter.limit("20/minute")
-async def export_case_pdf(
-    request: Request,
-    case_id: int,
-    current_user: User = Depends(get_current_user_dep),
-    db: Session = Depends(get_db)
-):
-    """
-    Export case brief as branded PDF
-    
-    **Requires:** JWT Bearer authentication (clients can only export their own cases; lawyers/admins can export any)
-    
-    **Returns:** PDF file with 9anounAI branding (Content-Disposition: attachment)
-    """
-    try:
-        from fastapi.responses import StreamingResponse
-        from app.brief_export import CaseBriefExporter
-        
-        # Get case
-        case = db.query(Case).filter(Case.id == case_id).first()
-        
-        if not case:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Case #{case_id} not found"
-            )
-        
-        if not verify_case_ownership(case.user_id, current_user):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied: you do not have permission to export this case"
-            )
-        
-        # Generate PDF (exporter only needs case object)
-        exporter = CaseBriefExporter()
-        pdf_buffer = exporter.generate_pdf(case)
-        
-        # Reset buffer position
-        pdf_buffer.seek(0)
-        
-        # Generate safe filename
-        from app.security import sanitize_filename
-        safe_filename = sanitize_filename(f"case_{case_id}_{datetime.now().strftime('%Y%m%d')}.pdf")
-        
-        logger.info(f"PDF export for case #{case_id}: {safe_filename}")
-        
-        # Return streaming response
-        return StreamingResponse(
-            pdf_buffer,
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f"attachment; filename={safe_filename}"
-            }
-        )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"PDF export failed for case #{case_id}: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate PDF: {str(e)}"
-        )
-
-
-@app.get("/api/matchmaking/share/{share_token}", tags=["Matchmaking"])
-@limiter.limit("60/minute")
-async def get_case_by_share_token(
-    request: Request,
-    share_token: str,
-    db: Session = Depends(get_db)
-):
-    """
-    Get case details by share token (public, no auth required)
-    
-    **Public endpoint** - No API key required
-    
-    **Purpose:** Share case details with clients via secure link
-    
-    **Returns:** Read-only case details (redacted sensitive info)
-    """
-    try:
-        # Validate token format (UUID4)
-        import uuid
-        try:
-            uuid.UUID(share_token, version=4)
-        except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid share token format"
-            )
-        
-        # Get case
-        matcher = LawyerMatcher(db)
-        case = matcher.get_case_by_share_token(share_token)
-        
-        if not case:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Case not found or share link expired"
-            )
-        
-        # Get matched lawyer (redact contact info for privacy)
-        matched_lawyer = None
-        match_info = None
-        if case.match_requests:
-            match = case.match_requests[0]
-            matched_lawyer = {
-                "full_name": match.lawyer.full_name,
-                "specialties": match.lawyer.get_specialties(),
-                "city": match.lawyer.city,
-                "is_verified": match.lawyer.verified,
-                "bar_number": match.lawyer.bar_number if match.lawyer.verified else None
-            }
-            match_info = {
-                "status": match.status,
-                "created_at": match.created_at.isoformat() if match.created_at else None
-            }
-        
-        # Build read-only response (redact user contact info)
-        response = {
-            "case": {
-                "id": case.id,
-                "created_at": case.created_at.isoformat() if case.created_at else None,
-                "risk_level": case.risk_level,
-                "detected_specialty": case.detected_specialty,
-                "ai_summary": case.ai_summary,
-                "cited_articles": json.loads(case.cited_articles) if case.cited_articles else [],
-                "status": case.status
-            },
-            "matched_lawyer": matched_lawyer,
-            "match": match_info,
-            "disclaimer": settings.legal_disclaimer,
-            "note": "This is a read-only view. Contact information is redacted for privacy."
-        }
-        
-        logger.info(f"Share link accessed: case #{case.id} via token {share_token[:8]}...")
-        
-        return response
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Share link access failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retrieve case: {str(e)}"
-        )
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(
-        "app.main:app",
-        host=settings.api_host,
-        port=settings.api_port,
-        reload=settings.api_reload,
-        log_level=settings.log_level.lower()
+def accessible_case(db, case_id, user):
+    case = db.get(Case, case_id)
+    if case is None:
+        raise HTTPException(404, "case_unknown")
+    assigned = user.role == "lawyer" and user.lawyer_profile_id and any(
+        match.lawyer_id == user.lawyer_profile_id for match in case.match_requests
     )
+    if user.role != "admin" and case.user_id != user.id and not assigned:
+        raise HTTPException(403, "case_forbidden")
+    return case
+
+
+@app.get("/api/matchmaking/cases/{case_id}")
+@limiter.limit("60/minute")
+def get_case(request: Request, case_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    case = accessible_case(db, case_id, user)
+    return {"case": case.to_dict(include_share_token=True), "matches": [m.to_dict() for m in case.match_requests]}
+
+
+@app.get("/api/matchmaking/cases/{case_id}/export-pdf")
+@limiter.limit("20/minute")
+def export_case(request: Request, case_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    case = accessible_case(db, case_id, user)
+    return Response(CaseBriefExporter().generate_pdf(case).getvalue(), media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="dossier-{case_id}.pdf"'})
+
+
+@app.get("/api/matchmaking/share/{share_token}")
+@limiter.limit("60/minute")
+def shared_case(request: Request, share_token: str, db: Session = Depends(get_db)):
+    case = LawyerMatcher(db).get_case_by_share_token(share_token)
+    if not case:
+        raise HTTPException(404, "case_unknown")
+    match = case.match_requests[0] if case.match_requests else None
+    return {"case": {"id": case.id, "status": case.status, "created_at": case.created_at,
+                     "ai_summary": None, "cited_articles": [], "risk_level": None, "detected_specialty": None},
+            "match": {"status": match.status} if match else None, "matched_lawyer": None,
+            "disclaimer": settings.legal_disclaimer, "note": "Vue en lecture seule."}
+
+
+@app.get("/api/etl/status")
+@limiter.limit("20/minute")
+def etl_status(request: Request, _key=Depends(verify_api_key)):
+    if loader is None:
+        raise HTTPException(503, "index_unavailable")
+    stats = loader.get_collection_stats()
+    models = ollama_client.get_model_info() if ollama_client else {}
+    models["embedding_model"] = ENCODER
+    return {"last_etl_run": loader.get_last_etl_run(), "collection": stats,
+            "database_stats": stats, "ollama_models": models, "timestamp": datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/ingest", response_model=IngestResponse)
+@limiter.limit("5/hour")
+def ingest_data(request: Request, reset: bool = False, _key=Depends(verify_api_key)):
+    from scripts.run_etl import run_etl_pipeline
+    if reset:
+        raise HTTPException(409, "new_snapshot_required")
+    if not etl_slot.acquire(blocking=False):
+        raise HTTPException(429, "etl_busy")
+    try:
+        result = run_etl_pipeline()
+    except ValueError:
+        raise HTTPException(409, "new_snapshot_required") from None
+    finally:
+        etl_slot.release()
+    return IngestResponse(success=True, message="Collection validée.",
+                          articles_indexed=result["collection"]["total_articles"],
+                          sources_processed=result["source_files"])
+
+
+dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+if (dist / "assets").is_dir():
+    app.mount("/app/assets", StaticFiles(directory=dist / "assets"), name="app-assets")
+
+
+@app.get("/app", include_in_schema=False)
+@app.get("/app/{path:path}", include_in_schema=False)
+def frontend(path: str = ""):
+    index = dist / "index.html"
+    if not index.is_file():
+        raise HTTPException(404, "frontend_not_built")
+    if path == "Contrat_exemple.pdf":
+        return FileResponse(dist / path, media_type="application/pdf")
+    if Path(path).suffix:
+        raise HTTPException(404)
+    return FileResponse(index)

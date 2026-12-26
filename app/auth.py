@@ -3,8 +3,9 @@ Authentication Module - JWT tokens and password hashing
 Uses bcrypt for password hashing and PyJWT for token generation
 """
 import os
+import secrets
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import bcrypt
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 security_bearer = HTTPBearer(auto_error=False)
 
 # Load from environment
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "CHANGE_ME_IN_PRODUCTION_USE_LONG_RANDOM_STRING")
+SECRET_KEY = os.getenv("JWT_SECRET_KEY") or secrets.token_urlsafe(48)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
@@ -59,14 +60,14 @@ class JWTManager:
     @staticmethod
     def create_access_token(user_id: int, email: str, role: str) -> str:
         """Create a JWT access token"""
-        expires_at = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
         
         payload = {
             "sub": str(user_id),  # Subject (user ID)
             "email": email,
             "role": role,
             "exp": expires_at,  # Expiration time
-            "iat": datetime.utcnow()  # Issued at
+            "iat": datetime.now(timezone.utc)  # Issued at
         }
         
         token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
@@ -154,7 +155,7 @@ def verify_case_ownership(case_user_id: Optional[int], current_user: User) -> bo
         True if user has access, False otherwise
     """
     # Admin and lawyers can access all cases
-    if current_user.role in ["admin", "lawyer"]:
+    if current_user.role == "admin":
         return True
     
     # Users can only access their own cases

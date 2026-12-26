@@ -8,18 +8,9 @@ from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 import re
 
-# PDF extraction
-try:
-    import fitz  # PyMuPDF
-    HAS_PYMUPDF = True
-except ImportError:
-    HAS_PYMUPDF = False
+from app.etl.transform_paths import supported_pdf_pages
 
-try:
-    from pypdf import PdfReader
-    HAS_PYPDF = True
-except ImportError:
-    HAS_PYPDF = False
+from pypdf import PdfReader
 
 # HTML extraction
 try:
@@ -67,7 +58,7 @@ class LegalDocumentExtractor:
         extracted_docs = []
         
         # Extract PDFs
-        pdf_files = list(self.raw_data_dir.glob("**/*.pdf"))
+        pdf_files = sorted(self.raw_data_dir.glob("**/*.pdf"))
         logger.info(f"Found {len(pdf_files)} PDF files")
         
         for pdf_path in pdf_files:
@@ -77,7 +68,7 @@ class LegalDocumentExtractor:
                     extracted_docs.append(doc)
                     logger.info(f"✓ Extracted: {pdf_path.name}")
             except Exception as e:
-                logger.error(f"✗ Failed to extract {pdf_path.name}: {e}")
+                raise RuntimeError(f"PDF extraction failed: {pdf_path.name}") from e
         
         # Extract HTML files
         html_files = list(self.raw_data_dir.glob("**/*.html")) + \
@@ -91,7 +82,7 @@ class LegalDocumentExtractor:
                     extracted_docs.append(doc)
                     logger.info(f"✓ Extracted: {html_path.name}")
             except Exception as e:
-                logger.error(f"✗ Failed to extract {html_path.name}: {e}")
+                raise RuntimeError(f"HTML extraction failed: {html_path.name}") from e
         
         logger.info(f"Successfully extracted {len(extracted_docs)} documents")
         return extracted_docs
@@ -106,71 +97,16 @@ class LegalDocumentExtractor:
         Returns:
             ExtractedDocument or None if extraction fails
         """
-        # Try PyMuPDF first (better quality)
-        if HAS_PYMUPDF:
-            try:
-                return self._extract_pdf_pymupdf(pdf_path)
-            except Exception as e:
-                logger.warning(f"PyMuPDF extraction failed for {pdf_path.name}: {e}")
-        
-        # Fallback to pypdf
-        if HAS_PYPDF:
-            try:
-                return self._extract_pdf_pypdf(pdf_path)
-            except Exception as e:
-                logger.error(f"pypdf extraction failed for {pdf_path.name}: {e}")
-        
-        raise RuntimeError(
-            "No PDF library available. Install: pip install pymupdf or pip install pypdf"
-        )
-    
-    def _extract_pdf_pymupdf(self, pdf_path: Path) -> ExtractedDocument:
-        """Extract PDF using PyMuPDF (better quality, handles Arabic)"""
-        doc = fitz.open(pdf_path)
-        
-        text_parts = []
-        for page_num in range(len(doc)):
-            page = doc[page_num]
-            text = page.get_text()
-            text_parts.append(text)
-        
-        doc.close()
-        
-        raw_text = "\n".join(text_parts)
-        
-        # Extract basic metadata
-        metadata = self._extract_pdf_metadata(pdf_path, raw_text)
-        
-        return ExtractedDocument(
-            file_path=str(pdf_path),
-            raw_text=raw_text,
-            file_type="pdf",
-            metadata=metadata,
-            extraction_method="pymupdf"
-        )
-    
-    def _extract_pdf_pypdf(self, pdf_path: Path) -> ExtractedDocument:
-        """Extract PDF using pypdf (fallback)"""
         reader = PdfReader(pdf_path)
-        
-        text_parts = []
-        for page in reader.pages:
-            text = page.extract_text()
-            text_parts.append(text)
-        
-        raw_text = "\n".join(text_parts)
-        
-        # Extract basic metadata
+        first, last = supported_pdf_pages(pdf_path.name, len(reader.pages))
+        pages = [""] * len(reader.pages)
+        for index in range(first - 1, last):
+            pages[index] = reader.pages[index].extract_text() or ""
+        raw_text = "\f".join(pages)
         metadata = self._extract_pdf_metadata(pdf_path, raw_text)
-        
-        return ExtractedDocument(
-            file_path=str(pdf_path),
-            raw_text=raw_text,
-            file_type="pdf",
-            metadata=metadata,
-            extraction_method="pypdf"
-        )
-    
+        metadata["pages"] = pages
+        return ExtractedDocument(str(pdf_path), raw_text, "pdf", metadata, "pypdf")
+
     def _extract_pdf_metadata(self, pdf_path: Path, raw_text: str) -> Dict[str, Any]:
         """Extract metadata from PDF filename and content"""
         metadata = {
@@ -243,8 +179,7 @@ class LegalDocumentExtractor:
             )
         
         except Exception as e:
-            logger.error(f"HTML extraction failed for {html_path.name}: {e}")
-            return None
+            raise RuntimeError(f"HTML extraction failed: {html_path.name}") from e
     
     def _extract_html_metadata(
         self,

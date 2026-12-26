@@ -37,3 +37,9 @@ Thumbs.db
 # Uploaded files
 uploads/
 temp/
+
+node_modules/
+playwright-report/
+test-results/
+.verification/
+.pytest_cache/

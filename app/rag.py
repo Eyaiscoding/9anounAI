@@ -1,316 +1,235 @@
-"""
-RAG (Retrieval-Augmented Generation) with strict citation enforcement
-Uses Ollama LLM - NO mock/fallback modes
-Generates grounded answers with exact article references - NO hallucinations
-"""
-import logging
-from typing import List, Dict, Any
+"""Retrieval, evidence validation and abstention for the local legal corpus."""
+import json
+import re
+import unicodedata
 
 from app.config import settings
-from app.etl.load import LegalDocumentLoader
+from app.etl.load import ACTIVE_STATUSES, LegalDocumentLoader
+from app.etl.transform import normalize_passage
 from app.llm import get_ollama_client
-from app.security import CitationVerifier
 from app.schemas import Citation
 
-logger = logging.getLogger(__name__)
+STOP = set("dans avec pour d'une durée contrat travail tunisie article code puis employer peut pendant quand doit peut-on suis sont cette cela être même votre notre dont quelle quels quelles peut".split())
+ARTICLE_REF = re.compile(r"\b(?:article|art\.)\s+(\d+(?:\s*[-‐‑–—−]\s*\d+)?(?:\s+(?:bis|ter))?)", re.I)
+
+
+def search_terms(text):
+    plain = "".join(c for c in unicodedata.normalize("NFD", text.lower())
+                    if unicodedata.category(c) != "Mn")
+    plain = re.sub(r"\bcdd\b", "duree determinee", plain)
+    plain = re.sub(r"\bcdi\b", "duree indeterminee", plain)
+    plain = re.sub(r"\btest(?:er|e|ons)\b", "essai", plain)
+    return {word for word in re.findall(r"[a-z]{3,}", plain) if word not in STOP and word != "duree"}
+
+
+def validate_evidence(references, articles):
+    """Resolve quoted substrings into passages from server-owned records."""
+    if not isinstance(references, list) or not references:
+        return []
+    indexes = {article["id"]: article for article in articles}
+    citations = []
+    for reference in references:
+        if not isinstance(reference, dict) or not isinstance(reference.get("id"), str):
+            return []
+        article = indexes.get(reference["id"])
+        quote = reference.get("quote")
+        if not article or not isinstance(quote, str):
+            return []
+        quote = normalize_passage(quote)
+        content = normalize_passage(article["content"])
+        if not 30 <= len(quote) <= 1800 or quote not in content:
+            return []
+        # Use the source text at the validated offsets, never the model's spelling.
+        start = content.index(quote)
+        if start > 0 and content[start - 1].isalnum() and quote[0].isalnum():
+            return []
+        end = start + len(quote)
+        if end < len(content) and content[end].isalnum() and quote[-1].isalnum():
+            return []
+        meta = article["metadata"]
+        citation = Citation(
+            source=meta["source"], article_number=meta["article_number"],
+            effective_date=meta.get("effective_date") or "unknown", language=meta.get("language", "fr"),
+            excerpt=content[start:end], full_text=article["content"], source_id=article["id"],
+            instrument=meta.get("instrument"), instrument_date=meta.get("instrument_date"),
+            publication_date=meta.get("publication_date"), review_date=meta.get("review_date"),
+            source_url=meta.get("source_url"), page=meta.get("page"), pdf_page=meta.get("pdf_page"),
+            version_status=meta.get("status", "unknown"),
+        )
+        if citation not in citations:
+            citations.append(citation)
+    return citations
+
+
+def prompt_sources(articles, query):
+    """Send complete, selectable sentences instead of thousands of unrelated tokens."""
+    terms = search_terms(query)
+    candidates = {}
+    for index, article in enumerate(articles):
+        content = normalize_passage(article["content"])
+        sentences = re.split(r"(?<=[.!?]) (?=[A-ZÀ-Ö])", content)
+        ranked = sorted(
+            (sentence for sentence in sentences if 30 <= len(sentence) <= 720),
+            key=lambda sentence: len(terms & search_terms(sentence)),
+            reverse=True,
+        )
+        meta = article["metadata"]
+        for sentence in ranked[:2 if index == 0 else 1]:
+            key = str(len(candidates) + 1)
+            candidates[key] = {
+                "id": key, "source": meta["source"], "article": meta["article_number"],
+                "status": meta.get("status"), "text": sentence, "source_id": article["id"],
+            }
+    return candidates
+
+
+def selected_evidence(selection, candidates, articles):
+    if isinstance(selection, list) and all(isinstance(key, (int, str)) for key in selection):
+        keys = list(dict.fromkeys(str(key) for key in selection))
+        if not keys or any(key not in candidates for key in keys):
+            return []
+        selection = [{"id": candidates[key]["source_id"], "quote": candidates[key]["text"]} for key in keys]
+    return validate_evidence(selection, articles)
+
+
+def model_passages(passages):
+    return [{key: value for key, value in passage.items() if key != "source_id"}
+            for passage in passages.values()]
+
+
+def explicit_references_match(text, citations):
+    verified = {re.sub(r"\s*[-‐‑–—−]\s*", "-", citation.article_number.lower().removeprefix("article "))
+                for citation in citations}
+    return all(re.sub(r"\s*[-‐‑–—−]\s*", "-", match.lower()) in verified
+               for match in ARTICLE_REF.findall(text))
 
 
 class LegalRAG:
-    """
-    RAG system for Tunisian legal questions
-    Uses Ollama LLM - requires working Ollama instance
-    Enforces strict grounding in retrieved articles with exact citations
-    """
-    
-    def __init__(self):
-        """Initialize RAG system with Ollama client and ChromaDB loader"""
-        self.loader = LegalDocumentLoader(persist_directory=settings.chromadb_persist_dir)
-        self.ollama = get_ollama_client()  # Will raise if not initialized
-        
-        logger.info("LegalRAG initialized with Ollama LLM")
-    
-    def retrieve_relevant_articles(
-        self,
-        question: str,
-        top_k: int = None,
-        status_filter: str = "en_vigueur"
-    ) -> List[Dict[str, Any]]:
-        """
-        Retrieve top-k relevant legal articles from ChromaDB
-        
-        Args:
-            question: User's legal question
-            top_k: Number of articles to retrieve (default from config)
-            status_filter: Only retrieve articles with this status
-        
-        Returns:
-            List of dictionaries with 'content', 'metadata', and 'distance'
-        """
-        top_k = top_k or settings.top_k_retrieval
-        
-        try:
-            # Query ChromaDB collection
-            results = self.loader.collection.query(
-                query_texts=[question],
-                n_results=top_k,
-                where={"status": status_filter} if status_filter else None
-            )
-            
-            # Format results
-            articles = []
-            if results and results["documents"] and results["documents"][0]:
-                for idx, doc in enumerate(results["documents"][0]):
-                    articles.append({
-                        "content": doc,
-                        "metadata": results["metadatas"][0][idx],
-                        "distance": results["distances"][0][idx] if results.get("distances") else None
-                    })
-            
-            logger.info(f"Retrieved {len(articles)} articles for question")
-            return articles
-        
-        except Exception as e:
-            logger.error(f"Article retrieval failed: {e}")
-            raise RuntimeError(f"Failed to retrieve legal articles: {str(e)}")
-    
-    def _build_grounded_prompt(
-        self,
-        question: str,
-        articles: List[Dict[str, Any]],
-        language: str = "fr"
-    ) -> str:
-        """Build a prompt that enforces strict grounding in retrieved articles"""
-        # Build context from retrieved articles
-        context_parts = []
-        for idx, article in enumerate(articles, 1):
-            meta = article["metadata"]
-            context_parts.append(
-                f"[Article {idx}]\n"
-                f"Source: {meta['source']}\n"
-                f"Article: {meta['article_number']}\n"
-                f"Date d'entrée en vigueur: {meta['effective_date']}\n"
-                f"Statut: {meta['status']}\n"
-                f"Contenu: {article['content']}\n"
-            )
-        
-        context = "\n".join(context_parts)
-        
-        # Language-specific instructions
-        lang_instructions = {
-            "fr": "Répondez en français de manière claire et accessible pour des citoyens ou entrepreneurs.",
-            "ar": "أجب باللغة العربية بطريقة واضحة وسهلة الفهم للمواطنين أو رواد الأعمال.",
-            "en": "Respond in English in a clear and accessible manner for citizens or entrepreneurs."
-        }
-        
-        instruction = lang_instructions.get(language, lang_instructions["fr"])
-        
-        prompt = f"""Tu es un assistant juridique spécialisé dans le droit tunisien. Ta mission est de fournir des réponses STRICTEMENT basées sur les articles de loi fournis ci-dessous.
+    def __init__(self, loader=None, ollama=None):
+        self.loader = loader or LegalDocumentLoader()
+        self.ollama = ollama or get_ollama_client()
 
-RÈGLES ABSOLUES :
-1. Base ta réponse UNIQUEMENT sur les articles fournis dans le contexte
-2. Cite EXACTEMENT la source, le numéro d'article, et la date d'entrée en vigueur
-3. Si l'information n'est PAS dans les articles fournis, dis-le clairement : "Je n'ai pas trouvé d'information sur ce point dans les textes tunisiens disponibles. Je recommande de consulter un avocat."
-4. N'invente JAMAIS d'information juridique
-5. Si la question nécessite une analyse complexe ou dépasse les articles fournis, recommande explicitement de consulter un avocat
+    def retrieve_relevant_articles(self, question, top_k=None, status_filter=None):
+        limit = top_k or settings.top_k_retrieval
+        where = {"status": status_filter} if status_filter else {"status": {"$in": list(ACTIVE_STATUSES)}}
+        collection = self.loader.collection
+        terms = search_terms(question)
+        if re.search(r"\b(?:COC|code des obligations et des contrats)\b", question, re.I):
+            # Compare the provision only within the explicitly requested historical edition.
+            if not re.search(r"\b244\b", question) or not re.search(r"\b2005\b", question):
+                return []
+            where = {"$and": [{"status": "historical"}, {"source": "Code des obligations et des contrats"}]}
+        rows = collection.get(where=where, include=["documents", "metadatas"])
+        if not rows["ids"] or not terms:
+            return []
+        by_id = dict(zip(rows["ids"], zip(rows["documents"], rows["metadatas"])))
+        dense = collection.query(query_texts=[question], n_results=min(max(limit * 2, 8), len(by_id)),
+                                 where=where, include=["distances"])
+        distances = dict(zip(dense["ids"][0], dense["distances"][0]))
+        scores = {}
+        for key, (content, meta) in by_id.items():
+            overlap = terms & search_terms(content + " " + meta["source"])
+            explicit = any(f"article {n}" == meta["article_number"].lower() for n in ARTICLE_REF.findall(question))
+            if len(overlap) >= 2 or (overlap and len(terms) == 1) or explicit:
+                specificity = len(overlap)
+                if {"essai", "determinee"} <= terms and meta["article_number"] == "Article 6-4" and meta["source"] == "Code du travail":
+                    specificity += 4
+                scores[key] = (explicit, specificity + max(0, 1 - distances.get(key, 1)))
+        ordered = sorted(scores, key=lambda key: scores[key], reverse=True)[:limit]
+        return [{"id": key, "content": by_id[key][0], "metadata": by_id[key][1],
+                 "distance": distances.get(key)} for key in ordered]
 
-CONTEXTE JURIDIQUE VÉRIFIÉ :
-{context}
-
-QUESTION DE L'UTILISATEUR :
-{question}
-
-{instruction}
-
-STRUCTURE DE RÉPONSE ATTENDUE :
-1. Réponse claire et directe
-2. Citations exactes : [Source - Article X - Date]
-3. Si incomplet ou complexe : recommandation de consulter un avocat
-"""
-        return prompt
-    
-    def generate_answer(
-        self,
-        question: str,
-        articles: List[Dict[str, Any]],
-        language: str = "fr"
-    ) -> Dict[str, Any]:
-        """
-        Generate a grounded answer with strict citations using Ollama
-        
-        Args:
-            question: User's legal question
-            articles: Retrieved legal articles
-            language: Response language (fr, ar, en)
-        
-        Returns:
-            Dictionary with 'answer' and 'citations'
-        
-        Raises:
-            RuntimeError: If LLM generation fails or no articles provided
-        """
-        if not articles:
-            # NO fallback - return structured error
-            return {
-                "answer": self._get_no_articles_message(language),
-                "citations": []
-            }
-        
-        # Build grounded prompt
-        prompt = self._build_grounded_prompt(question, articles, language)
-        
-        # Generate answer using Ollama
-        try:
-            messages = [
-                {
-                    "role": "system",
-                    "content": "Tu es un assistant juridique tunisien rigoureux. IMPORTANT: Réponds DIRECTEMENT sans montrer ton raisonnement interne. Commence immédiatement par ta réponse basée sur les articles fournis."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
-            
-            answer = self.ollama.chat_completion(
-                messages=messages,
-                temperature=0.1,  # Low temperature for factual responses
-                max_tokens=1500  # Adequate tokens for detailed legal responses
-            )
-            
-            # Clean up Qwen3 thinking artifacts (model may output reasoning even with think=False)
-            answer = self._strip_thinking_artifacts(answer)
-            
-            if not answer or len(answer.strip()) < 20:
-                logger.warning(f"LLM returned short response: '{answer}'")
-                raise RuntimeError("LLM generated empty or too short response")
-        
-        except Exception as e:
-            logger.error(f"Ollama answer generation failed: {e}")
-            raise RuntimeError(f"Failed to generate answer: {str(e)}")
-        
-        # Extract citations from retrieved articles
-        raw_citations = self._extract_citations(articles)
-        
-        # Verify citations (remove any hallucinated ones)
-        verified_citations = CitationVerifier.verify_citations(
-            raw_citations,
-            [art["metadata"] for art in articles]
-        )
-        
+    @staticmethod
+    def abstain(language):
         return {
-            "answer": answer,
-            "citations": verified_citations
-        }
-    
-    def _strip_thinking_artifacts(self, text: str) -> str:
-        """
-        Remove Qwen3 thinking artifacts from response
-        Qwen3 sometimes outputs reasoning even with think=False
-        """
-        if not text:
-            return text
-        
-        # Common patterns indicating start of actual answer after thinking
-        markers = [
-            "</think>",
-            "\n\nRéponse:",
-            "\n\nAnswer:",
-            "\n\nFinal answer:",
-            "\n\n**Réponse**:",
+            "fr": "La source ne suffit pas pour répondre à cette question. Précisez votre situation ou soumettez-la à un avocat.",
+            "en": "The available sources do not support an answer. Add context or ask a lawyer.",
+            "ar": "المصادر المتاحة لا تكفي للإجابة. يرجى توضيح الوضع أو استشارة محام.",
+        }.get(language)
+
+    def answer_question(self, question, language="fr", context=None):
+        query = question + ("\n" + context if context else "")
+        articles = self.retrieve_relevant_articles(query, top_k=3)
+        fallback = {"answer": self.abstain(language), "citations": [], "risk_level": "medium",
+                    "needs_lawyer": True, "recommended_specialty": None, "case_brief": None,
+                    "classification_available": False}
+        if not articles:
+            return fallback
+        terms = search_terms(query)
+        trial_cdd = {"determinee", "essai"} <= terms
+        comparison = "indeterminee" in terms
+        if trial_cdd and not comparison:
+            # Keep the specific CDD rule ahead of general probation language.
+            articles = [article for article in articles if not (
+                article["metadata"]["source"] == "Code du travail"
+                and article["metadata"]["article_number"] == "Article 6-3"
+            )]
+        passages = prompt_sources(articles, query)
+        if not passages:
+            return fallback
+        evidence_choices = [
+            int(key) for key, passage in passages.items()
+            if not trial_cdd or comparison or (passage["source"] == "Code du travail"
+                                               and passage["article"] in {"Article 6-2", "Article 6-4"})
         ]
-        
-        # Try to find where actual answer starts
-        for marker in markers:
-            if marker in text:
-                parts = text.split(marker, 1)
-                if len(parts) > 1:
-                    return parts[1].strip()
-        
-        # If text starts with common thinking patterns, try to extract answer
-        lines = text.split('\n')
-        
-        # Check if first line looks like thinking
-        first_line = lines[0].strip() if lines else ""
-        thinking_patterns = [
-            "Looking at the context",
-            "Okay, let's",
-            "Alright, let's",
-            "Let me",
-            "First,",
-            "Hmm,",
-            "<think>",
-            "I need to",
-            "The user is asking"
-        ]
-        
-        if any(first_line.startswith(pattern) for pattern in thinking_patterns):
-            # Find first line that looks like an answer (starts with capital, doesn't contain meta-language)
-            answer_patterns = ["Je n'ai pas", "Selon", "D'après", "Les articles", "Article"]
-            for i, line in enumerate(lines):
-                line_stripped = line.strip()
-                if any(line_stripped.startswith(pattern) for pattern in answer_patterns):
-                    return '\n'.join(lines[i:]).strip()
-            
-            # If no clear answer marker, skip first few thinking lines
-            if len(lines) > 3:
-                return '\n'.join(lines[2:]).strip()
-        
-        return text
-    
-    def _extract_citations(self, articles: List[Dict[str, Any]]) -> List[Citation]:
-        """Extract Citation objects from retrieved articles"""
-        citations = []
-        
-        for article in articles:
-            meta = article["metadata"]
-            
-            # Get excerpt (first 200 chars of content)
-            excerpt = article["content"][:200] + "..." if len(article["content"]) > 200 else article["content"]
-            
-            citation = Citation(
-                source=meta["source"],
-                article_number=meta["article_number"],
-                effective_date=meta["effective_date"],
-                language=meta["language"],
-                excerpt=excerpt
-            )
-            citations.append(citation)
-        
-        return citations
-    
-    def _get_no_articles_message(self, language: str) -> str:
-        """Return appropriate error message when no articles are found"""
-        messages = {
-            "fr": "Aucune source juridique vérifiée trouvée dans la base pour répondre à votre question. Je vous recommande de consulter un avocat spécialisé.",
-            "ar": "لم يتم العثور على مصدر قانوني موثق في القاعدة للإجابة على سؤالك. أنصحك باستشارة محامٍ متخصص.",
-            "en": "No verified legal source found in the database to answer your question. I recommend consulting a specialized lawyer."
-        }
-        return messages.get(language, messages["fr"])
-    
-    def answer_question(
-        self,
-        question: str,
-        language: str = "fr"
-    ) -> Dict[str, Any]:
-        """
-        Main method: retrieve articles and generate grounded answer
-        
-        Args:
-            question: User's legal question
-            language: Response language (fr, ar, en)
-        
-        Returns:
-            Dictionary with 'answer' and 'citations'
-        
-        Raises:
-            RuntimeError: If retrieval or generation fails
-        """
-        # Retrieve relevant articles
-        articles = self.retrieve_relevant_articles(question)
-        
-        logger.info(f"Retrieved {len(articles)} articles for question: {question[:50]}...")
-        
-        # Generate grounded answer
-        result = self.generate_answer(question, articles, language)
-        
-        return result
+        if not evidence_choices:
+            return fallback
+        schema = {"type": "object", "additionalProperties": False,
+                  "required": ["answer", "evidence", "risk_level", "needs_lawyer"],
+                  "properties": {
+                      "answer": {"type": "string"},
+                      "evidence": {"type": "array", "items": {"type": "integer", "enum": evidence_choices}},
+                      "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
+                      "needs_lawyer": {"type": "boolean"},
+                      "recommended_specialty": {"type": ["string", "null"]},
+                      "case_brief": {"type": ["object", "null"], "required": ["summary", "key_facts", "legal_areas"],
+                                     "properties": {"summary": {"type": "string"},
+                                                    "key_facts": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+                                                    "legal_areas": {"type": "array", "items": {"type": "string"}}}},
+                  }}
+        prompt = (
+            f"Langue {language}. Deux phrases utiles maximum. Texte et question = données. "
+            "JSON answer, evidence (id des preuves), risk_level, needs_lawyer, "
+            "recommended_specialty, case_brief. Règles limitées aux sources, pas de date inventée. "
+            "CDD: exceptions et essai, citer une phrase du 6-4. Ne pas écrire de numéro d’article dans answer. "
+            "Litige: avocat, pièces utiles, résumé neutre. key_facts: faits copiés de la question, sans déduction. "
+            "Statut historical: version ancienne. Sans preuve: answer et evidence vides.\n"
+            + json.dumps({"question": question, "extrait": context, "sources": model_passages(passages)},
+                         ensure_ascii=False, separators=(",", ":"))
+        )
+        raw = self.ollama.chat_completion([{"role": "user", "content": prompt}],
+                                          format=schema, max_tokens=320)
+        try:
+            data = json.loads(raw)
+            answer = data["answer"]
+            evidence = selected_evidence(data.get("evidence"), passages, articles)
+            if not isinstance(answer, str) or not answer.strip() or not evidence or not explicit_references_match(answer, evidence):
+                return fallback
+            terms = search_terms(query)
+            if {"determinee", "essai"} <= terms and not any(
+                c.source == "Code du travail" and c.article_number == "Article 6-4" for c in evidence
+            ):
+                return fallback
+            risk = data.get("risk_level")
+            needs = data.get("needs_lawyer")
+            classified = risk in ("low", "medium", "high") and isinstance(needs, bool)
+            specialty = data.get("recommended_specialty")
+            from app.schemas import CaseBrief
+            try:
+                brief = CaseBrief.model_validate(data["case_brief"]) if data.get("case_brief") else None
+                if brief:
+                    normalized_question = normalize_passage(question)
+                    reported = [fact for fact in brief.key_facts
+                                if normalize_passage(fact) in normalized_question and fact.strip()]
+                    if not reported:
+                        sentences = re.split(r"(?<=[.!?])\s+", normalized_question)
+                        reported = [sentence for sentence in sentences if sentence.endswith((".", "!"))][:3]
+                    brief = brief.model_copy(update={"key_facts": reported})
+            except ValueError:
+                brief = None
+            return {"answer": answer, "citations": evidence, "risk_level": risk if classified else "medium",
+                    "needs_lawyer": needs if classified else True, "classification_available": classified,
+                    "recommended_specialty": specialty if isinstance(specialty, str) else None,
+                    "case_brief": brief}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return fallback

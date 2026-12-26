@@ -1,411 +1,201 @@
-"""
-ETL Transform Module - Clean, parse, and structure legal articles
-Implements SHA-256 content hashing for deduplication
-"""
-import logging
-import re
+"""Structure locally sourced statutes without treating cross-references as headings."""
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 import hashlib
 import json
-from pathlib import Path
-from typing import List, Dict, Any, Optional
-from dataclasses import dataclass, asdict
-from datetime import datetime
+import re
+import unicodedata
 
 from app.etl.extract import ExtractedDocument
+from app.etl.transform_paths import EXCLUDED_FILES, SOURCES
 
-logger = logging.getLogger(__name__)
-
+DASH = r"[-‐‑–—−]"
+HEADING = re.compile(
+    rf"^[ \t]*(?P<form>Article|Art\.?|الفصل)[ \t]+"
+    rf"(?P<number>premier|1er|الأول|\d+(?:[ \t]*\n?[ \t]*{DASH}[ \t]*\n?[ \t]*\d+)?"
+    r"(?:[ \t]+(?:bis|ter|quater|quinquies|sexies))?)"
+    r"(?P<alin>[ \t]+premier alinéa)?(?:[ \t]*\(\s*nouveau\s*\))?"
+    rf"[ \t]*(?:[:.—–]|-)",
+    re.MULTILINE | re.IGNORECASE,
+)
+FINANCE_HEADING = re.compile(
+    r"^[ 	]*(?P<form>Art\.|Article)[ 	]+(?P<number>premier|\d+)[ 	]*"
+    r"(?:\(nouveau\)[ 	]*)?[-–—:]", re.IGNORECASE | re.MULTILINE,
+)
+HEADER = re.compile(
+    r"(?im)^\s*(?:Page (\d+)\s+Journal Officiel[^\n]*?N°\s*\d+|"
+    r"N°\s*\d+\s+Journal Officiel[^\n]*?Page (\d+))[ \t]*"
+)
+SIGNATURE = re.compile(r"(?im)^Tunis, le .+$")
+END_NOTES = re.compile(r"(?ims)^_{4,}[^\n]*\n\(1\) Travaux pr.paratoires[^\n]*\n.*?\d{4}\.[ \t]*")
+SECTION = re.compile(r"(?im)^(?:Chapitre|Titre)\s+[^\n]+\n[^\n]+\n")
 
 @dataclass
 class LegalArticle:
-    """Structured legal article with metadata"""
     content: str
     source: str
     article_number: str
-    effective_date: str
-    jort_number: Optional[str]
-    status: str  # en_vigueur | modifie | abroge
+    effective_date: str | None
+    jort_number: str | None
+    status: str
     verified_by_lawyer: bool
-    language: str  # fr | ar
-    keywords: List[str]
-    section: Optional[str]
-    content_hash: str  # SHA-256 hash for deduplication
+    language: str
+    keywords: list[str]
+    section: str | None
+    content_hash: str
     extracted_at: str
-    
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        data = asdict(self)
-        return data
-    
-    def to_jsonl(self) -> str:
-        """Convert to JSONL format"""
-        return json.dumps(self.to_dict(), ensure_ascii=False)
+    instrument_date: str | None = None
+    publication_date: str | None = None
+    review_date: str | None = None
+    instrument: str | None = None
+    source_url: str | None = None
+    page: int | None = None
+    pdf_page: int | None = None
+    source_file: str | None = None
+    source_hash: str | None = None
+
+    def to_dict(self):
+        return asdict(self)
+
+    @property
+    def source_id(self):
+        identity = json.dumps([self.source_file, self.source, self.article_number], ensure_ascii=False)
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def normalize_text(raw: str, *, normalize_numbers=True) -> str:
+    raw = unicodedata.normalize("NFC", raw).replace("\r\n", "\n")
+    raw = raw.translate(str.maketrans({"\u00a0": " ", "\u202f": " ", "\u200e": None,
+                                      "\u200f": None, "\ufeff": None}))
+    if not normalize_numbers:
+        return raw
+    return re.sub(rf"(?<=\d)[ \t]*(?:\n[ \t]*)?{DASH}[ \t]*(?:\n[ \t]*)?(?=\d)", "-", raw)
+
+
+def normalize_passage(text: str) -> str:
+    """Compare legal quotations allowing typography and whitespace only."""
+    text = normalize_text(text).translate(str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"'}))
+    return " ".join(text.split())
 
 
 class LegalDocumentTransformer:
-    """Transform extracted documents into structured legal articles"""
-    
-    # Article patterns (French and Arabic)
-    ARTICLE_PATTERNS = [
-        # French patterns
-        r"(?:Article|Art\.?)\s+(?:premier|1er)",  # Article premier, Article 1er
-        r"(?:Article|Art\.?)\s+(\d+)(?:-(\d+))?(?:\s+(?:bis|ter))?(?:\s+\(nouveau\))?",  # Article 6-4, Article 23 bis
-        # Arabic patterns
-        r"(?:الفصل|فصل)\s+(?:الأول|(\d+)(?:-(\d+))?)",  # الفصل الأول, الفصل 6
-    ]
-    
-    # Status keywords
-    STATUS_KEYWORDS = {
-        "en_vigueur": ["en vigueur", "applicable", "نافذ"],
-        "modifie": ["modifié", "amendé", "معدل"],
-        "abroge": ["abrogé", "annulé", "ملغى"]
-    }
-    
-    def __init__(self, processed_data_dir: str = "./data/processed"):
-        """
-        Initialize transformer
-        
-        Args:
-            processed_data_dir: Directory for processed JSONL output
-        """
+    def __init__(self, processed_data_dir="./data/processed"):
         self.processed_data_dir = Path(processed_data_dir)
-        
-        if not self.processed_data_dir.exists():
-            self.processed_data_dir.mkdir(parents=True, exist_ok=True)
-            logger.info(f"Created processed data directory: {self.processed_data_dir}")
-        
-        self.compiled_patterns = [re.compile(p, re.IGNORECASE | re.MULTILINE) for p in self.ARTICLE_PATTERNS]
-    
-    def transform_all(self, extracted_docs: List[ExtractedDocument]) -> List[LegalArticle]:
-        """
-        Transform all extracted documents into structured articles
-        
-        Args:
-            extracted_docs: List of extracted documents
-        
-        Returns:
-            List of structured legal articles
-        """
-        all_articles = []
-        
+
+    def transform_all(self, extracted_docs):
+        articles = {}
         for doc in extracted_docs:
-            try:
-                # Clean text
-                cleaned_text = self._clean_text(doc.raw_text)
-                
-                # Parse articles
-                articles = self._parse_articles(
-                    cleaned_text,
-                    doc.metadata,
-                    doc.file_path
-                )
-                
-                all_articles.extend(articles)
-                logger.info(f"✓ Transformed {doc.metadata.get('filename')}: {len(articles)} articles")
-            
-            except Exception as e:
-                logger.error(f"✗ Failed to transform {doc.metadata.get('filename')}: {e}")
-        
-        logger.info(f"Total articles extracted: {len(all_articles)}")
-        return all_articles
-    
-    def _clean_text(self, raw_text: str) -> str:
-        """
-        Clean PDF/HTML extraction artifacts
-        
-        - Remove page numbers, headers, footers
-        - Fix broken Arabic/French whitespace
-        - UTF-8 normalization
-        """
-        text = raw_text
-        
-        # Remove page numbers (e.g., "Page 1", "1/10", "صفحة 1")
-        text = re.sub(r'(?:Page|صفحة)\s*\d+', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\d+\s*/\s*\d+', '', text)
-        
-        # Remove excessive whitespace
-        text = re.sub(r'\n\s*\n\s*\n+', '\n\n', text)
-        text = re.sub(r' {2,}', ' ', text)
-        
-        # Fix broken Arabic text (normalize Arabic characters)
-        text = text.replace('\u200e', '')  # LTR mark
-        text = text.replace('\u200f', '')  # RTL mark
-        text = text.replace('\ufeff', '')  # Zero-width no-break space
-        
-        # Normalize French diacritics
-        text = text.replace('\u00a0', ' ')  # Non-breaking space
-        
-        # Remove common headers/footers
-        header_patterns = [
-            r'(?i)République\s+Tunisienne.*?Officiel.*?\n',
-            r'(?i)Journal\s+Officiel.*?\n',
-            r'الجمهورية\s+التونسية.*?\n',
-            r'الرائد\s+الرسمي.*?\n'
-        ]
-        
-        for pattern in header_patterns:
-            text = re.sub(pattern, '', text, flags=re.MULTILINE)
-        
-        return text.strip()
-    
-    def _parse_articles(
-        self,
-        cleaned_text: str,
-        metadata: Dict[str, Any],
-        file_path: str
-    ) -> List[LegalArticle]:
-        """
-        Parse legal articles from cleaned text
-        
-        Args:
-            cleaned_text: Cleaned document text
-            metadata: Document metadata
-            file_path: Source file path
-        
-        Returns:
-            List of parsed articles
-        """
-        articles = []
-        
-        # Find all article positions
-        article_positions = []
-        
-        for pattern in self.compiled_patterns:
-            for match in pattern.finditer(cleaned_text):
-                # Extract full match text as article number
-                full_match = match.group(0).strip()
-                article_positions.append({
-                    "start": match.start(),
-                    "end": match.end(),
-                    "number": full_match,  # Full match (e.g., "Article 6-4")
-                })
-        
-        # Sort by position
-        article_positions.sort(key=lambda x: x["start"])
-        
-        if not article_positions:
-            logger.warning(f"No articles found in {metadata.get('filename')}")
+            for article in self.transform(doc):
+                if article.source_id in articles:
+                    raise ValueError(f"Ambiguous article identity: {article.source} {article.article_number}")
+                articles[article.source_id] = article
+        return list(articles.values())
+
+    def transform(self, doc: ExtractedDocument):
+        name = doc.metadata.get("filename", Path(doc.file_path).name)
+        if name in EXCLUDED_FILES:
             return []
-        
-        # Extract content between articles
-        for i, article_pos in enumerate(article_positions):
-            start = article_pos["end"]
-            end = article_positions[i + 1]["start"] if i + 1 < len(article_positions) else len(cleaned_text)
-            
-            content = cleaned_text[start:end].strip()
-            
-            if len(content) < 20:  # Skip very short fragments
+        pages = doc.metadata.get("pages") or doc.raw_text.split("\f")
+        first, last, instrument, instrument_date, publication, journal, url = SOURCES.get(
+            name,
+            (1, len(pages), doc.metadata.get("title", name), None, None, None, None),
+        )
+        if name.startswith("jort-") and name not in SOURCES:
+            raise ValueError(f"Declare the instrument and page range for {name} before indexing.")
+        body_parts = []
+        page_ranges = []
+        offset = 0
+        for number, raw in enumerate(pages[first - 1:last], first):
+            raw = normalize_text(raw, normalize_numbers=not name.endswith("2025-148.pdf"))
+            # PDF 148 places these two headings on the last line of their title.
+            if name.endswith("2025-148.pdf"):
+                raw = re.sub(r"[ \t]+(?=Art\. (?:32|57) [–-])", "\n", raw)
+            header = HEADER.match(raw)
+            printed = int(header[1] or header[2]) if header else None
+            if header:
+                raw = raw[header.end():]
+            raw = END_NOTES.sub("", raw)
+            # A signature closes the selected law even if another begins on the same page.
+            end = SIGNATURE.search(raw)
+            raw = raw[:end.start()] if end else raw
+            page_ranges.append((offset, printed, number))
+            part = raw.strip() + "\n"
+            body_parts.append(part)
+            offset += len(part)
+            if end:
+                break
+        body = "".join(body_parts)
+        pattern = FINANCE_HEADING if name.endswith("2025-148.pdf") else HEADING
+        headings = list(pattern.finditer(body))
+        if name.endswith("2025-148.pdf"):
+            main_headings = []
+            for heading in headings:
+                expected = str(len(main_headings) + 1)
+                if heading["number"].lower() in ({"1", "1er", "premier"} if expected == "1" else {expected}):
+                    main_headings.append(heading)
+            if main_headings[-1]["number"] != "110":
+                raise ValueError("Finances 2026: la succession des articles principaux est incomplète.")
+            headings = main_headings
+        parent = None
+        articles = []
+        source_bytes = Path(doc.file_path)
+        source_hash = hashlib.sha256(
+            source_bytes.read_bytes() if source_bytes.is_file() else doc.raw_text.encode()
+        ).hexdigest()
+        for i, heading in enumerate(headings):
+            number = " ".join(heading["number"].lower().split())
+            if number in {"premier", "1er"}:
+                number = "1"
+            if heading.groupdict().get("alin"):
+                number += ", premier alinéa"
+            formal = heading["form"].lower()
+            if formal.startswith("art") and formal != "article":
+                parent = number
+            elif number == "1":
+                parent = "1"
+            amended = instrument == "Loi n° 2025-9" and formal == "article" and number != "1"
+            source = "Code du travail" if amended else instrument
+            end = headings[i+1].start() if i+1 < len(headings) else len(body)
+            content = SECTION.sub("", body[heading.end():end]).strip()
+            if not content:
                 continue
-            
-            # Build full article text (including article number)
-            full_content = f"{article_pos['number']}: {content}"
-            
-            # Determine source
-            source = self._determine_source(metadata, cleaned_text)
-            
-            # Determine status
-            status = self._determine_status(full_content)
-            
-            # Extract keywords
-            keywords = self._extract_keywords(full_content)
-            
-            # Compute content hash for deduplication
-            content_hash = self._compute_content_hash(full_content)
-            
-            # Determine effective date
-            effective_date = self._extract_effective_date(cleaned_text, metadata)
-            
-            # Create article
-            article = LegalArticle(
-                content=full_content,
-                source=source,
-                article_number=article_pos["number"],
-                effective_date=effective_date,
-                jort_number=self._extract_jort_number(metadata, cleaned_text),
-                status=status,
-                verified_by_lawyer=False,  # Manual verification required
-                language=metadata.get("language", "fr"),
-                keywords=keywords,
-                section=None,  # Could be extracted from section headers
-                content_hash=content_hash,
-                extracted_at=datetime.utcnow().isoformat()
-            )
-            
-            articles.append(article)
-        
+            article_page = next(p for p in reversed(page_ranges) if p[0] <= heading.start())
+            language = doc.metadata.get("language", "fr")
+            id_label = "الفصل" if language == "ar" else "Article"
+            article_number = f"{id_label} {number}"
+            section = f"Article {parent} de la {instrument}" if amended else None
+            default_status = "historical" if name == "coc-2005-article-244.html" else "unknown"
+            status = doc.metadata.get("article_statuses", {}).get(article_number, default_status)
+            if status not in {"unknown", "en_vigueur", "modifie", "abroge", "superseded", "historical"}:
+                raise ValueError(f"Unexpected article status: {status}")
+            page_url = f"{url}#page={article_page[2]}" if url and url.endswith(".pdf") else url
+            articles.append(LegalArticle(
+                content=content, source=source, article_number=article_number, effective_date=None,
+                jort_number=journal, status=status, verified_by_lawyer=False, language=language,
+                keywords=[], section=section, content_hash=hashlib.sha256(content.encode()).hexdigest(),
+                extracted_at=datetime.now(timezone.utc).isoformat(), instrument_date=instrument_date,
+                publication_date=publication, instrument=instrument, source_url=page_url,
+                page=article_page[1], pdf_page=article_page[2], source_file=name, source_hash=source_hash,
+            ))
         return articles
-    
-    def _determine_source(self, metadata: Dict[str, Any], text: str) -> str:
-        """Determine the legal source from metadata and content"""
-        filename = metadata.get("filename", "")
-        
-        # Check filename patterns (handle both spaces and underscores)
-        filename_lower = filename.lower().replace(" ", "_")
-        
-        if "code_du_travail" in filename_lower or "code du travail" in text[:500].lower():
-            return "Code du travail.pdf"
-        elif "code_des_obligations" in filename_lower or "code des obligations" in text[:500].lower():
-            return "Code des Obligations et des Contrats.pdf"
-        elif "code_commerce" in filename_lower or "code de commerce" in text[:500].lower():
-            return "Code de Commerce.pdf"
-        elif "startup" in filename_lower or "2018-20" in filename:
-            return "Loi n° 2018-20.pdf"
-        elif "jort" in filename_lower:
-            # Use original filename for JORT files
-            return filename
-        elif "loi" in filename_lower:
-            # Try to extract law number
-            law_match = re.search(r"loi[_\s]+n?°?\s*(\d{4}[-_]\d+)", filename, re.IGNORECASE)
-            if law_match:
-                return f"Loi n° {law_match.group(1).replace('_', '-')}.pdf"
-        
-        # Fallback to JORT number if available
-        if metadata.get("jort_number"):
-            return f"jort-journal-officiel-fr-{metadata['jort_year']}-{metadata['jort_number']:03d}.pdf"
-        
-        # Last resort: use original filename
-        return filename
-    
-    def _determine_status(self, content: str) -> str:
-        """Determine article status from content"""
-        content_lower = content.lower()
-        
-        for status, keywords in self.STATUS_KEYWORDS.items():
-            if any(kw in content_lower for kw in keywords):
-                return status
-        
-        # Default: assume en_vigueur if not explicitly marked
-        return "en_vigueur"
-    
-    def _extract_keywords(self, content: str) -> List[str]:
-        """Extract keywords from article content"""
-        keywords = []
-        
-        # French legal keywords
-        french_keywords = [
-            "contrat", "travail", "employeur", "salarié", "bail", "loyer",
-            "société", "startup", "action", "capital", "impôt", "taxe",
-            "licenciement", "préavis", "indemnité", "clause"
-        ]
-        
-        # Arabic legal keywords
-        arabic_keywords = [
-            "عقد", "عمل", "موظف", "أجير", "إيجار", "كراء",
-            "شركة", "أسهم", "ضريبة", "فصل", "تعويض"
-        ]
-        
-        content_lower = content.lower()
-        
-        for kw in french_keywords + arabic_keywords:
-            if kw in content_lower:
-                keywords.append(kw)
-        
-        return keywords[:10]  # Limit to 10 keywords
-    
-    def _compute_content_hash(self, content: str) -> str:
-        """Compute SHA-256 hash of content for deduplication"""
-        # Normalize content before hashing (remove extra whitespace)
-        normalized = re.sub(r'\s+', ' ', content).strip()
-        return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
-    
-    def _extract_effective_date(
-        self,
-        text: str,
-        metadata: Dict[str, Any]
-    ) -> str:
-        """Extract effective date from text or metadata"""
-        # Try to find date in first 1000 chars
-        date_patterns = [
-            r"(?:à partir du|à compter du|effective date|en vigueur)\s+(\d{1,2}\s+\w+\s+\d{4})",
-            r"(?:à partir du|à compter du|effective date)\s+(\d{1,2}[/-]\d{1,2}[/-]\d{4})",
-            r"(\d{1,2}\s+(?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)\s+\d{4})",
-            r"(\d{4}[-/]\d{1,2}[-/]\d{1,2})",  # ISO format
-        ]
-        
-        for pattern in date_patterns:
-            match = re.search(pattern, text[:2000], re.IGNORECASE)
-            if match:
-                return match.group(1)
-        
-        # Try to extract from JORT filename: jort-journal-officiel-fr-2025-061.pdf
-        filename = metadata.get("filename", "")
-        jort_match = re.search(r"(\d{4})-(\d{3})", filename)
-        if jort_match:
-            year = jort_match.group(1)
-            # Try to find day/month in first pages
-            date_match = re.search(r"(\d{1,2})\s+(janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)\s+\d{4}", text[:2000], re.IGNORECASE)
-            if date_match:
-                return date_match.group(0)
-            return f"1 janvier {year}"  # Default to January 1st
-        
-        # Fallback to JORT year if available
-        if metadata.get("jort_year"):
-            return f"1 janvier {metadata['jort_year']}"
-        
-        return "Date inconnue"
-    
-    def _extract_jort_number(self, metadata: Dict[str, Any], text: str) -> Optional[str]:
-        """Extract JORT number"""
-        if metadata.get("jort_number"):
-            return f"{metadata['jort_year']}-{metadata['jort_number']}"
-        
-        # Try to find in text
-        jort_match = re.search(r"JORT\s+(?:n°\s*)?(\d{4}[-/]\d{2,3})", text[:1000], re.IGNORECASE)
-        if jort_match:
-            return jort_match.group(1)
-        
-        return None
-    
-    def save_to_jsonl(self, articles: List[LegalArticle], filename: str = "articles.jsonl") -> Path:
-        """
-        Save articles to JSONL file
-        
-        Args:
-            articles: List of legal articles
-            filename: Output filename
-        
-        Returns:
-            Path to saved file
-        """
-        output_path = self.processed_data_dir / filename
-        
-        with open(output_path, 'w', encoding='utf-8') as f:
+
+    def save_to_jsonl(self, articles):
+        self.processed_data_dir.mkdir(parents=True, exist_ok=True)
+        path = self.processed_data_dir / "articles.jsonl"
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(
+            "".join(json.dumps(a.to_dict(), ensure_ascii=False) + "\n" for a in articles), encoding="utf-8"
+        )
+        temporary.replace(path)
+        return path
+
+    def get_transform_stats(self, articles):
+        counts = {}
+        for key in ("source", "language", "status"):
+            groups = {}
             for article in articles:
-                f.write(article.to_jsonl() + '\n')
-        
-        logger.info(f"Saved {len(articles)} articles to {output_path}")
-        return output_path
-    
-    def get_transform_stats(self, articles: List[LegalArticle]) -> Dict[str, Any]:
-        """Get statistics about transformed articles"""
-        if not articles:
-            return {
-                "total_articles": 0,
-                "by_source": {},
-                "by_language": {},
-                "by_status": {},
-                "unique_hashes": 0
-            }
-        
-        stats = {
-            "total_articles": len(articles),
-            "by_source": {},
-            "by_language": {},
-            "by_status": {},
-            "unique_hashes": len(set(a.content_hash for a in articles))
-        }
-        
-        for article in articles:
-            # Count by source
-            source = article.source
-            stats["by_source"][source] = stats["by_source"].get(source, 0) + 1
-            
-            # Count by language
-            lang = article.language
-            stats["by_language"][lang] = stats["by_language"].get(lang, 0) + 1
-            
-            # Count by status
-            status = article.status
-            stats["by_status"][status] = stats["by_status"].get(status, 0) + 1
-        
-        return stats
+                value = getattr(article, key)
+                groups[value] = groups.get(value, 0) + 1
+            counts[f"by_{key}"] = groups
+        return {"total_articles": len(articles), "unique_hashes": len({a.content_hash for a in articles}), **counts}

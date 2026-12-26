@@ -1,201 +1,132 @@
-"""
-Pydantic schemas for API request/response validation
-"""
+"""Wire contracts for the FastAPI routes."""
+from typing import Literal
 from pydantic import BaseModel, Field
-from typing import List, Optional, Literal
-from datetime import date
+
+Language = Literal["fr", "ar", "en"]
+Risk = Literal["low", "medium", "high"]
 
 
 class Citation(BaseModel):
-    """Citation metadata for legal article reference"""
-    source: str = Field(..., description="Legal code or law name")
-    article_number: str = Field(..., description="Article identifier")
-    effective_date: str = Field(..., description="Date when article became effective")
-    language: Literal["fr", "ar"] = Field(..., description="Language of the article")
-    excerpt: Optional[str] = Field(None, description="Relevant excerpt from the article")
+    source: str
+    article_number: str
+    effective_date: str = "unknown"
+    language: Literal["fr", "ar"]
+    excerpt: str | None = None
+    full_text: str | None = None
+    source_id: str | None = None
+    instrument: str | None = None
+    instrument_date: str | None = None
+    publication_date: str | None = None
+    review_date: str | None = None
+    source_url: str | None = None
+    page: int | None = None
+    pdf_page: int | None = None
+    version_status: str | None = None
 
 
 class ChatRequest(BaseModel):
-    """Request schema for /api/chat endpoint"""
-    question: str = Field(..., min_length=3, description="User's legal question")
-    language: Literal["fr", "ar", "en"] = Field(
-        "fr", 
-        description="Preferred response language"
-    )
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "question": "Quelle est la durée maximale d'un CDD en Tunisie?",
-                "language": "fr"
-            }
-        }
+    question: str = Field(min_length=10, max_length=5000)
+    language: Language = "fr"
+    context: str | None = Field(default=None, max_length=5000)
 
 
 class CaseBrief(BaseModel):
-    """Auto-generated brief for lawyer escalation"""
     summary: str
-    key_facts: List[str] = Field(..., max_length=3)
-    legal_areas: List[str]
+    key_facts: list[str] = Field(max_length=3)
+    legal_areas: list[str]
 
 
 class ChatResponse(BaseModel):
-    """Response schema for /api/chat endpoint"""
-    answer: str = Field(..., description="Plain-language legal answer")
-    citations: List[Citation] = Field(..., description="Exact article references")
-    risk_level: Literal["low", "medium", "high"] = Field(
-        ..., 
-        description="Assessed complexity/risk level"
-    )
-    needs_lawyer: bool = Field(..., description="Whether lawyer consultation is recommended")
-    recommended_specialty: Optional[str] = Field(
-        None, 
-        description="Legal specialty if lawyer needed"
-    )
-    case_brief: Optional[CaseBrief] = Field(
-        None, 
-        description="Auto-generated brief if needs_lawyer=True"
-    )
-    disclaimer: str = Field(..., description="Legal disclaimer")
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "answer": "Selon la loi 2025-9, la durée maximale d'un CDD est de 4 ans...",
-                "citations": [
-                    {
-                        "source": "Loi 2025-9 (CDD/CDI)",
-                        "article_number": "Article 6-4",
-                        "effective_date": "2025-05-21",
-                        "language": "fr"
-                    }
-                ],
-                "risk_level": "low",
-                "needs_lawyer": False,
-                "recommended_specialty": None,
-                "case_brief": None,
-                "disclaimer": "Information juridique basée sur les textes tunisiens vérifiés..."
-            }
-        }
+    answer: str
+    citations: list[Citation]
+    risk_level: Risk
+    needs_lawyer: bool
+    recommended_specialty: str | None = None
+    case_brief: CaseBrief | None = None
+    disclaimer: str
+    classification_available: bool = True
+    analysis_ref: str | None = None
+
+    model_config = {"json_schema_extra": {"example": {
+        "answer": "La loi du 21 mai 2025 exclut la période d’essai dans les contrats de travail à durée déterminée.",
+        "citations": [{"source": "Code du travail", "article_number": "Article 6-4",
+                       "effective_date": "unknown", "instrument_date": "2025-05-21",
+                       "publication_date": "2025-05-23", "page": 1296, "language": "fr"}],
+        "risk_level": "medium", "needs_lawyer": False, "case_brief": None,
+        "disclaimer": "Information juridique générale. Elle ne remplace pas un avis d’avocat.",
+    }}}
 
 
 class FlaggedClause(BaseModel):
-    """Flagged clause in contract analysis"""
-    clause_text: str = Field(..., description="Exact text of the clause")
-    severity: Literal["green", "yellow", "red"] = Field(
-        ..., 
-        description="Risk level: green=ok, yellow=review, red=problematic"
-    )
-    explanation: str = Field(..., description="Why this clause is flagged")
-    cited_article: Optional[str] = Field(None, description="Relevant legal article")
-    suggested_revision: Optional[str] = Field(
-        None, 
-        description="Recommended clause revision"
-    )
+    clause_text: str
+    severity: Literal["green", "yellow", "red"]
+    explanation: str
+    cited_article: str | None = None
+    suggested_revision: str | None = None
+    clause_id: str | None = None
+    page: int | None = None
+    start: int | None = Field(default=None, description="Unicode code point offset in extracted page text")
+    end: int | None = None
+    label: str | None = None
+    title: str | None = None
+    evidence: list[Citation] = Field(default_factory=list)
+    verification_method: Literal["statutory_check"] | None = None
+
+
+class DocumentPage(BaseModel):
+    page: int
+    text: str
 
 
 class ContractAnalysisResponse(BaseModel):
-    """Response schema for /api/analyze-contract endpoint"""
-    flagged_clauses: List[FlaggedClause] = Field(..., description="List of flagged clauses")
-    overall_risk: Literal["low", "medium", "high"] = Field(
-        ..., 
-        description="Overall contract risk assessment"
-    )
-    summary: str = Field(..., description="High-level contract analysis summary")
-    disclaimer: str = Field(..., description="Legal disclaimer")
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "flagged_clauses": [
-                    {
-                        "clause_text": "Le bailleur peut résilier le bail sans préavis",
-                        "severity": "red",
-                        "explanation": "Clause abusive contraire au COC Article 626",
-                        "cited_article": "COC Article 626",
-                        "suggested_revision": "Le bailleur doit respecter un préavis de 3 mois..."
-                    }
-                ],
-                "overall_risk": "medium",
-                "summary": "2 clauses problématiques détectées nécessitant révision",
-                "disclaimer": "Information juridique basée sur les textes tunisiens vérifiés..."
-            }
-        }
+    flagged_clauses: list[FlaggedClause]
+    overall_risk: Risk
+    summary: str
+    disclaimer: str
+    pages: list[DocumentPage] = Field(default_factory=list)
+    review_status: Literal["complete", "incomplete"] = "complete"
+    unreviewed_count: int = 0
 
 
 class HealthResponse(BaseModel):
-    """Response schema for /api/health endpoint"""
-    status: str = Field(..., description="API health status")
-    indexed_articles: int = Field(..., description="Number of articles in database")
-    database_ready: bool = Field(..., description="ChromaDB connection status")
-    version: str = Field(..., description="API version")
-    ollama_model: Optional[str] = Field(None, description="Active Ollama chat model")
-    embedding_model: Optional[str] = Field(None, description="Active embedding model")
-    last_etl_run: Optional[str] = Field(None, description="Timestamp of last ETL run")
+    status: str
+    indexed_articles: int
+    database_ready: bool
+    version: str
+    ollama_model: str | None = None
+    embedding_model: str | None = None
+    last_etl_run: str | None = None
 
 
 class IngestResponse(BaseModel):
-    """Response schema for /api/ingest endpoint"""
     success: bool
     message: str
     articles_indexed: int
-    sources_processed: List[str]
+    sources_processed: list[str]
 
-
-# ============================================================================
-# Authentication Schemas
-# ============================================================================
 
 class SignupRequest(BaseModel):
-    """Request schema for user signup"""
-    email: str = Field(..., description="User email address")
-    password: str = Field(..., min_length=8, description="Password (min 8 characters)")
-    full_name: str = Field(..., min_length=2, max_length=200, description="Full name")
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "email": "ahmed.benali@example.tn",
-                "password": "SecurePass123!",
-                "full_name": "Ahmed Ben Ali"
-            }
-        }
+    email: str = Field(max_length=200)
+    password: str = Field(min_length=8, max_length=72)
+    full_name: str = Field(min_length=2, max_length=200)
 
 
 class LoginRequest(BaseModel):
-    """Request schema for user login"""
-    email: str = Field(..., description="User email address")
-    password: str = Field(..., description="Password")
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "email": "ahmed.benali@example.tn",
-                "password": "SecurePass123!"
-            }
-        }
+    email: str = Field(max_length=200)
+    password: str = Field(max_length=72)
 
 
 class AuthResponse(BaseModel):
-    """Response schema for authentication endpoints"""
-    user: dict = Field(..., description="User profile (excludes password_hash)")
-    access_token: str = Field(..., description="JWT access token")
-    token_type: str = Field(default="bearer", description="Token type")
-    expires_in: int = Field(default=3600, description="Token expiration in seconds")
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "user": {
-                    "id": 1,
-                    "email": "ahmed.benali@example.tn",
-                    "full_name": "Ahmed Ben Ali",
-                    "role": "client",
-                    "is_active": True,
-                    "created_at": "2026-12-24T10:30:00"
-                },
-                "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-                "token_type": "bearer",
-                "expires_in": 3600
-            }
-        }
+    user: dict
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int = 3600
+
+
+class CaseDraft(BaseModel):
+    statement: str = Field(min_length=1, max_length=6000)
+    facts: str = Field(default="", max_length=6000)
+    missing_dates: str = Field(default="", max_length=3000)
+    questions: str = Field(default="", max_length=3000)
+    documents: str = Field(default="", max_length=3000)
+    contract_excerpt: str | None = Field(default=None, max_length=5000)

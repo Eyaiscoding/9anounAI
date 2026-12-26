@@ -33,13 +33,8 @@ class APIKeyAuth:
         """
         self.api_keys = set(api_keys or [])
         
-        # Generate demo key for development (SHA-256 of "demo-key-123")
-        demo_key_hash = hashlib.sha256(b"demo-key-123").hexdigest()
-        self.api_keys.add(demo_key_hash)
-        
-        logger.info(f"API key auth initialized with {len(self.api_keys)} keys")
-        logger.info("Demo API key: demo-key-123")
-    
+        logger.info("Admin API key authentication configured (%s keys)", len(self.api_keys))
+
     def hash_key(self, raw_key: str) -> str:
         """Hash an API key using SHA-256"""
         return hashlib.sha256(raw_key.encode()).hexdigest()
@@ -176,7 +171,7 @@ class PDFValidator:
                 detail="Invalid filename (path traversal attempt detected)"
             )
         
-        logger.info(f"PDF validation passed: {filename} ({len(file_content)} bytes)")
+        logger.info("PDF validation passed (%s bytes)", len(file_content))
 
 
 # ============================================================================
@@ -432,7 +427,7 @@ class AuditLogger:
         """Log contract analysis (never logs actual content)"""
         logger.info(
             f"Contract Analysis | IP: {client_ip} | "
-            f"File: {filename} ({file_size} bytes) | "
+            f"Size: {file_size} bytes | "
             f"Risk: {risk_level} | Flagged: {flagged_clauses}"
         )
     

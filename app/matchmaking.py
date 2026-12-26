@@ -6,7 +6,7 @@ import json
 import logging
 from typing import List, Dict, Any, Optional
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_
+from sqlalchemy import func, or_
 
 from app.database import Lawyer, Case, MatchRequest
 
@@ -56,11 +56,15 @@ class LawyerMatcher:
             query = query.filter(Lawyer.accepting_cases == True)
         
         if city:
-            query = query.filter(Lawyer.city == city)
+            query = query.filter(func.lower(Lawyer.city) == city.casefold())
         
         if specialty:
             # Match specialty in comma-separated list (case-insensitive)
-            query = query.filter(Lawyer.specialties.ilike(f"%{specialty}%"))
+            names = ["Droit du Travail", "Droit Social"] if specialty.casefold() in {
+                "droit du travail", "droit social", "droit de travail"
+            } else [specialty]
+            query = query.filter(or_(*(func.lower(Lawyer.specialties).contains(
+                name.casefold(), autoescape=True) for name in names)))
         
         # Order by experience (most experienced first)
         query = query.order_by(Lawyer.years_experience.desc())
@@ -117,8 +121,7 @@ class LawyerMatcher:
         )
         
         self.db.add(case)
-        self.db.commit()
-        self.db.refresh(case)
+        self.db.flush()
         
         logger.info(f"Created case #{case.id} - {case.detected_specialty} - Risk: {case.risk_level}")
         return case
@@ -160,8 +163,7 @@ class LawyerMatcher:
         # Update case status
         case.status = "matched"
         
-        self.db.commit()
-        self.db.refresh(match_request)
+        self.db.flush()
         
         logger.info(f"Created match: Case#{case.id} -> Lawyer#{lawyer.id} (score={match_score:.2f})")
         return match_request
@@ -191,16 +193,6 @@ class LawyerMatcher:
             accepting_only=True,
             limit=20
         )
-        
-        # If no matches with city preference, search nationally
-        if not lawyers and city_preference:
-            logger.info(f"No lawyers in {city_preference}, searching nationally")
-            lawyers = self.find_lawyers(
-                specialty=case.detected_specialty,
-                verified_only=True,
-                accepting_only=True,
-                limit=20
-            )
         
         # Score and rank lawyers
         matches = []
@@ -274,31 +266,13 @@ class LawyerMatcher:
         if not reasons:
             reasons.append("Avocat qualifié")
         
-        return " • ".join(reasons)
+        return " / ".join(reasons)
     
     def _build_ai_summary(self, triage_result: Dict[str, Any]) -> str:
         """Build AI summary from triage result"""
-        parts = []
-        
-        risk = triage_result.get("risk_level", "medium")
-        parts.append(f"Niveau de risque: {risk}")
-        
-        if triage_result.get("recommended_specialty"):
-            parts.append(f"Spécialité recommandée: {triage_result['recommended_specialty']}")
-        
-        # Handle case_brief (can be dict or CaseBrief object)
-        case_brief = triage_result.get("case_brief")
-        if case_brief:
-            # If it's a Pydantic model, convert to dict
-            if hasattr(case_brief, "dict"):
-                case_brief = case_brief.dict()
-            
-            # Extract summary points
-            if isinstance(case_brief, dict) and case_brief.get("summary_points"):
-                points = case_brief["summary_points"]
-                if points:
-                    parts.append("Points clés:")
-                    for point in points[:3]:  # First 3 points
-                        parts.append(f"• {point}")
-        
-        return "\n".join(parts)
+        brief = triage_result.get("case_brief")
+        if not brief:
+            return triage_result.get("answer", "")
+        if hasattr(brief, "model_dump"):
+            brief = brief.model_dump()
+        return "\n".join([brief["summary"], *brief.get("key_facts", []), ", ".join(brief.get("legal_areas", []))])

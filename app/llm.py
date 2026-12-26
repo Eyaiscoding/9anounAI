@@ -38,6 +38,7 @@ class OllamaClient:
     
     # Preferred chat models (in priority order)
     PREFERRED_CHAT_MODELS = [
+        "qwen3",
         "qwen2.5",
         "llama3.2",
         "llama3.1",
@@ -61,7 +62,7 @@ class OllamaClient:
         base_url: str = "http://localhost:11434",
         chat_model_override: Optional[str] = None,
         embedding_model_override: Optional[str] = None,
-        timeout: int = 30
+        timeout: int = 4
     ):
         """
         Initialize Ollama client with auto-detection
@@ -94,23 +95,12 @@ class OllamaClient:
         
         # Select embedding model (or use sentence-transformers fallback)
         self.embedding_model = embedding_model_override or self._select_best_embedding_model(installed_models)
-        self.use_sentence_transformers = self.embedding_model is None
+
         
         # Initialize sentence-transformers if needed
-        if self.use_sentence_transformers:
-            try:
-                from sentence_transformers import SentenceTransformer
-                self.sentence_transformer = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
-                logger.info("Using sentence-transformers for embeddings (no Ollama embedding model found)")
-            except ImportError:
-                raise RuntimeError(
-                    "No Ollama embedding model found and sentence-transformers not installed. "
-                    "Install: pip install sentence-transformers OR ollama pull nomic-embed-text"
-                )
-        
         logger.info(f"Ollama client initialized:")
         logger.info(f"  Chat model: {self.chat_model}")
-        logger.info(f"  Embedding model: {self.embedding_model or 'sentence-transformers (local)'}")
+        logger.info(f"  Embedding model: {self.embedding_model or 'Chroma index encoder'}")
         logger.info(f"  Base URL: {self.base_url}")
     
     def _fetch_installed_models(self) -> List[OllamaModel]:
@@ -188,7 +178,8 @@ class OllamaClient:
         messages: List[Dict[str, str]],
         temperature: float = 0.1,
         max_tokens: Optional[int] = None,
-        format: Optional[str] = None  # "json" for structured output
+        format: str | dict[str, Any] | None = None,
+        read_timeout: int = 100
     ) -> str:
         """
         Generate chat completion using Ollama
@@ -205,17 +196,18 @@ class OllamaClient:
             RuntimeError: If Ollama request fails
         """
         try:
-            # Build prompt from messages
-            prompt = self._build_prompt_from_messages(messages)
+            input_length = sum(len(message["content"]) for message in messages)
             
             payload = {
                 "model": self.chat_model,
-                "prompt": prompt,
+                "messages": messages,
                 "stream": False,
+                "keep_alive": "30m",
                 "think": False,  # TOP-LEVEL: Disable Qwen3 thinking mode to prevent token exhaustion
                 "options": {
                     "temperature": temperature,
-                    "num_ctx": 8192,
+                    "num_ctx": 3072 if input_length <= 6400 else 8192,
+                    "num_batch": 256,
                     "num_predict": max_tokens or 1024
                 }
             }
@@ -225,14 +217,14 @@ class OllamaClient:
                 payload["format"] = format
             
             response = requests.post(
-                f"{self.base_url}/api/generate",
+                f"{self.base_url}/api/chat",
                 json=payload,
-                timeout=120  # Longer timeout for LLM generation
+                timeout=(self.timeout, read_timeout)
             )
             response.raise_for_status()
             
             result = response.json()
-            response_text = result.get("response", "").strip()
+            response_text = result.get("message", {}).get("content", "").strip()
             
             # Strict <think>...</think> removal for Qwen3
             response_text = self._strip_think_tags(response_text)
@@ -241,7 +233,7 @@ class OllamaClient:
         
         except requests.exceptions.RequestException as e:
             logger.error(f"Ollama chat completion failed: {e}")
-            raise RuntimeError(f"LLM service unavailable: {str(e)}")
+            raise RuntimeError("LLM service unavailable") from e
     
     def _strip_think_tags(self, text: str) -> str:
         """
@@ -253,24 +245,6 @@ class OllamaClient:
         cleaned = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
         return cleaned.strip()
     
-    def _build_prompt_from_messages(self, messages: List[Dict[str, str]]) -> str:
-        """Convert OpenAI-style messages to Ollama prompt format"""
-        prompt_parts = []
-        
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            
-            if role == "system":
-                prompt_parts.append(f"System: {content}\n")
-            elif role == "user":
-                prompt_parts.append(f"User: {content}\n")
-            elif role == "assistant":
-                prompt_parts.append(f"Assistant: {content}\n")
-        
-        prompt_parts.append("Assistant:")
-        return "\n".join(prompt_parts)
-
     def generate_embeddings(self, texts: List[str]) -> List[List[float]]:
         """
         Generate embeddings for texts
@@ -284,14 +258,9 @@ class OllamaClient:
         Raises:
             RuntimeError: If embedding generation fails
         """
-        if self.use_sentence_transformers:
-            try:
-                embeddings = self.sentence_transformer.encode(texts, convert_to_numpy=True)
-                return embeddings.tolist()
-            except Exception as e:
-                logger.error(f"Sentence-transformers embedding failed: {e}")
-                raise RuntimeError(f"Embedding generation failed: {str(e)}")
-        
+        if self.embedding_model is None:
+            raise RuntimeError("The active index embeds documents and queries through Chroma.")
+
         # Use Ollama embedding model
         try:
             embeddings = []
@@ -322,7 +291,7 @@ class OllamaClient:
         """Get information about active models"""
         return {
             "chat_model": self.chat_model,
-            "embedding_model": self.embedding_model or "sentence-transformers (local)",
+            "embedding_model": self.embedding_model or "Chroma index encoder",
             "base_url": self.base_url,
             "status": "connected"
         }
@@ -335,7 +304,7 @@ class OllamaClient:
                 timeout=5
             )
             return response.status_code == 200
-        except:
+        except requests.exceptions.RequestException:
             return False
 
 
